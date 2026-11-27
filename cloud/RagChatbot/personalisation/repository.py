@@ -3,12 +3,28 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from typing import Optional
 
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session, joinedload
 
-from RagChatbot.personalisation.schemas import AuthenticatedChatContext, SafeAppointment, SafeCourse, SafeLocation, SafeProfile, SafeTimetableEntry
+from RagChatbot.config import rag_settings
+from RagChatbot.personalisation.schemas import (
+    AuthenticatedChatContext,
+    ParticipantLocationLookup,
+    SafeAppointment,
+    SafeCourse,
+    SafeLocation,
+    SafeParticipantLocation,
+    SafeProfile,
+    SafeTimetableEntry,
+)
+
+_TITLE_PREFIX_RE = re.compile(
+    r"^(?:dr\.?|prof\.?|professor|mr\.?|mrs\.?|ms\.?|miss|madam|sir|encik|puan|cik)\s+",
+    re.IGNORECASE,
+)
 
 
 class PersonalDataRepository:
@@ -198,6 +214,115 @@ class PersonalDataRepository:
             participant = row.host if row.guest_user_id == context.user_id else row.guest
             result.append(SafeAppointment(participant_name=getattr(participant, "full_name", "campus participant"), scheduled_at=row.scheduled_at, duration_minutes=int(row.duration_minutes or 0), status=str(row.status), location=self._location(row.location)))
         return result
+
+    @staticmethod
+    def _normalize_person_name(value: Optional[str]) -> str:
+        text = " ".join((value or "").strip().split())
+        while _TITLE_PREFIX_RE.match(text):
+            text = _TITLE_PREFIX_RE.sub("", text, count=1).strip()
+        return text.casefold()
+
+    @classmethod
+    def _person_matches(cls, user, target_name: Optional[str]) -> bool:
+        if not target_name:
+            return True
+        needle = cls._normalize_person_name(target_name)
+        if not needle:
+            return True
+        full = cls._normalize_person_name(getattr(user, "full_name", ""))
+        given = cls._normalize_person_name(getattr(user, "given_name", ""))
+        family = cls._normalize_person_name(getattr(user, "family_name", ""))
+        if not full and not given and not family:
+            return False
+        if needle in {full, given, family}:
+            return True
+        if needle in full:
+            return True
+        needle_tokens = set(needle.split())
+        name_tokens = set(full.split())
+        return bool(needle_tokens and needle_tokens.issubset(name_tokens))
+
+    def appointment_participant_location(
+        self,
+        context: AuthenticatedChatContext,
+        target_name: Optional[str] = None,
+        now_utc: Optional[dt.datetime] = None,
+    ) -> ParticipantLocationLookup:
+        from app.models.models import Appointment, Floorplan, Node, User, Visitor
+
+        if context.visitor_id:
+            visitor = self.db.query(Visitor).filter_by(visitor_id=context.visitor_id, user_id=context.user_id).first()
+            if not visitor or self._visitor_expired(getattr(visitor, "access_expiry", None)):
+                return ParticipantLocationLookup()
+            filters = [Appointment.guest_user_id == context.user_id]
+        else:
+            filters = [or_(Appointment.guest_user_id == context.user_id, Appointment.host_user_id == context.user_id)]
+
+        if now_utc is None:
+            current_utc = dt.datetime.utcnow()
+        elif now_utc.tzinfo is not None:
+            current_utc = now_utc.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        else:
+            current_utc = now_utc
+
+        lead = dt.timedelta(minutes=max(0, int(getattr(rag_settings, "APPOINTMENT_LOCATION_LEAD_MINUTES", 60))))
+        grace = dt.timedelta(minutes=max(0, int(getattr(rag_settings, "APPOINTMENT_LOCATION_GRACE_MINUTES", 0))))
+
+        rows = (
+            self.db.query(Appointment)
+            .options(
+                joinedload(Appointment.guest).joinedload(User.location).joinedload(Node.floorplan).joinedload(Floorplan.building),
+                joinedload(Appointment.host).joinedload(User.location).joinedload(Node.floorplan).joinedload(Floorplan.building),
+                joinedload(Appointment.location).joinedload(Node.floorplan).joinedload(Floorplan.building),
+            )
+            .filter(and_(*filters))
+            .order_by(Appointment.scheduled_at)
+            .all()
+        )
+
+        active_matches: list[SafeParticipantLocation] = []
+        pending_or_outside: list[SafeParticipantLocation] = []
+        seen_active_users: set[int] = set()
+
+        for row in rows:
+            status_upper = str(getattr(row, "status", "")).upper()
+            if status_upper in {"CANCELLED", "COMPLETED"}:
+                continue
+            participant = row.host if row.guest_user_id == context.user_id else row.guest
+            if participant is None or not getattr(participant, "is_active", True):
+                continue
+            if not self._person_matches(participant, target_name):
+                continue
+
+            duration = int(row.duration_minutes or 30)
+            window_start = row.scheduled_at - lead
+            window_end = row.scheduled_at + dt.timedelta(minutes=duration) + grace
+            in_window = window_start <= current_utc <= window_end
+
+            dto = SafeParticipantLocation(
+                participant_name=getattr(participant, "full_name", "campus participant"),
+                last_known_location=self._location(getattr(participant, "location", None)),
+                last_known_node_id=getattr(participant, "last_known_location", None),
+                last_seen=getattr(participant, "last_seen", None),
+                scheduled_location=self._location(row.location),
+                scheduled_at=row.scheduled_at,
+                duration_minutes=duration,
+                status=status_upper,
+            )
+
+            if status_upper == "CONFIRMED" and in_window:
+                pid = getattr(participant, "user_id", None)
+                if pid not in seen_active_users:
+                    if pid is not None:
+                        seen_active_users.add(pid)
+                    active_matches.append(dto)
+            elif row.scheduled_at + dt.timedelta(minutes=duration) + grace >= current_utc:
+                pending_or_outside.append(dto)
+
+        return ParticipantLocationLookup(
+            active_matches=tuple(active_matches),
+            pending_or_outside_window=tuple(pending_or_outside),
+        )
 
     @staticmethod
     def _visitor_expired(expiry) -> bool:

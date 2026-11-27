@@ -16,6 +16,7 @@ class PersonalIntent(str, Enum):
     NEXT_CLASS = "NEXT_CLASS"
     APPOINTMENTS = "APPOINTMENTS"
     NEXT_APPOINTMENT = "NEXT_APPOINTMENT"
+    APPOINTMENT_PARTICIPANT_LOCATION = "APPOINTMENT_PARTICIPANT_LOCATION"
     LOCATION = "LOCATION"
     PRIVACY_DENIED = "PRIVACY_DENIED"
 
@@ -36,6 +37,7 @@ class PersonalRoute:
     week_start: Optional[date] = None
     requires_authentication: bool = True
     clarification_question: Optional[str] = None
+    target_person_name: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,24 @@ class SafeAppointment:
 
 
 @dataclass(frozen=True)
+class SafeParticipantLocation:
+    participant_name: str
+    last_known_location: SafeLocation = field(default_factory=SafeLocation)
+    last_known_node_id: Optional[int] = None
+    last_seen: Optional[datetime] = None
+    scheduled_location: SafeLocation = field(default_factory=SafeLocation)
+    scheduled_at: Optional[datetime] = None
+    duration_minutes: int = 30
+    status: str = "CONFIRMED"
+
+
+@dataclass(frozen=True)
+class ParticipantLocationLookup:
+    active_matches: tuple[SafeParticipantLocation, ...] = ()
+    pending_or_outside_window: tuple[SafeParticipantLocation, ...] = ()
+
+
+@dataclass(frozen=True)
 class NavigationTarget:
     label: str
     location: SafeLocation
@@ -146,4 +166,6 @@ class PersonalResult:
     response_scope: str = "PERSONAL"
     authentication_required: bool = False
     navigation_target: Optional[NavigationTarget] = None
+    navigation_offer: Optional[NavigationTarget] = None
+    options: tuple[str, ...] = ()
     audit_marker: str = "PERSONAL_RESPONSE_REDACTED"

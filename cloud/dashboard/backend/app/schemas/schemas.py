@@ -775,7 +775,7 @@ class AppointmentBase(BaseSchema):
     guest_user_id: int
     host_user_id: int
     scheduled_at: datetime.datetime
-    duration_minutes: int = 30
+    duration_minutes: int = Field(default=30, gt=0, le=480)
     node_id: Optional[int] = None
     status: AppointmentStatusEnum = AppointmentStatusEnum.PENDING
     purpose: Optional[str] = None
@@ -787,7 +787,7 @@ class AppointmentCreate(AppointmentBase):
 class AppointmentUpdate(BaseSchema):
     status: Optional[AppointmentStatusEnum] = None
     scheduled_at: Optional[datetime.datetime] = None
-    duration_minutes: Optional[int] = None
+    duration_minutes: Optional[int] = Field(default=None, gt=0, le=480)
     node_id: Optional[int] = None
     purpose: Optional[str] = None
     host_email: Optional[str] = None
@@ -795,6 +795,12 @@ class AppointmentUpdate(BaseSchema):
 class AppointmentResponse(AppointmentBase):
     appointment_id: int
     created_at: datetime.datetime
+    guest_name: Optional[str] = None
+    guest_email: Optional[str] = None
+    host_name: Optional[str] = None
+    location_label: Optional[str] = None
+    building_name: Optional[str] = None
+    floor_level: Optional[int] = None
 
 class NotificationBase(BaseSchema):
     title: str

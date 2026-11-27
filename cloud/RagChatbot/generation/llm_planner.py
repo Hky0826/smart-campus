@@ -206,7 +206,7 @@ def plan_turn(
     # dispatch, but hide personal role capabilities from this planning call.
     planner_context = context
     detected_lang = detect_query_language(query)
-    personal_intent = parse_personal_intent(query)
+    personal_intent = parse_personal_intent(query, db=db)
     if personal_intent.intent == PersonalIntent.UNKNOWN:
         try:
             is_public_information = classify_query(query, db=db).category == "UNIVERSITY_INFO"
@@ -327,8 +327,11 @@ def _fallback_plan(query: str, context: AuthenticatedChatContext, db) -> Planner
     if detected_lang != "en":
         return PlannerResult("UNIVERSITY_INFORMATION", PlannerToolCall("retrieve_authorized_university_information", {"query": query}))
 
-    personal = parse_personal_intent(query)
+    personal = parse_personal_intent(query, db=db)
     if personal.intent != PersonalIntent.UNKNOWN:
+        if personal.intent == PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION:
+            args = {"person_name": personal.target_person_name} if personal.target_person_name else {}
+            return PlannerResult("PERSONAL", PlannerToolCall("get_appointment_participant_location", args))
         names = {
             PersonalIntent.PROFILE: "get_my_profile",
             PersonalIntent.COURSES: "get_my_courses",

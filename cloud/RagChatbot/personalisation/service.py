@@ -21,8 +21,48 @@ PRIVACY_DENIED_ANSWER = "I can only provide your own personal campus information
 TEMPORARY_ERROR_ANSWER = "Personal campus information is temporarily unavailable. Please try again later."
 
 
-def _result(route: PersonalRoute, answer: str, granted: bool, status: Optional[str] = None, *, auth=False, navigation=None) -> PersonalResult:
-    return PersonalResult(answer=answer, access_granted=granted, status_message=status, intent=route.intent, authentication_required=auth, navigation_target=navigation)
+APPOINTMENT_LOCATION_DENIED_ANSWER = (
+    "I can only share another person's location if you have a confirmed appointment with them right now."
+)
+
+
+def _result(
+    route: PersonalRoute,
+    answer: str,
+    granted: bool,
+    status: Optional[str] = None,
+    *,
+    auth=False,
+    navigation=None,
+    navigation_offer=None,
+    options: tuple[str, ...] = (),
+) -> PersonalResult:
+    return PersonalResult(
+        answer=answer,
+        access_granted=granted,
+        status_message=status,
+        intent=route.intent,
+        authentication_required=auth,
+        navigation_target=navigation,
+        navigation_offer=navigation_offer,
+        options=options,
+    )
+
+
+def _utc_to_campus(value: dt.datetime) -> dt.datetime:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=dt.timezone.utc)
+    return value.astimezone(rag_settings.campus_timezone)
+
+
+def _format_last_seen(last_seen: Optional[dt.datetime], local_now: dt.datetime) -> str:
+    if last_seen is None:
+        return "time not recorded"
+    local_seen = _utc_to_campus(last_seen)
+    time_str = local_seen.strftime("%I:%M %p").lstrip("0")
+    if local_seen.date() == local_now.date():
+        return f"today at {time_str}"
+    return f"on {local_seen.strftime('%d %b')} at {time_str}"
 
 
 def _format_time(value) -> str:
@@ -132,6 +172,99 @@ def handle_personal_request(route: PersonalRoute, context: AuthenticatedChatCont
             return _result(route, _format_timetable(selected, next_only=next_only), bool(selected), None if selected else "No timetable entries were found.", navigation=target)
         except Exception:
             return _result(route, TEMPORARY_ERROR_ANSWER, False, "Personal data service temporarily unavailable.")
+
+    if route.intent == PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION:
+        try:
+            now_utc = (
+                local_now.astimezone(dt.timezone.utc).replace(tzinfo=None)
+                if local_now.tzinfo is not None
+                else dt.datetime.utcnow()
+            )
+            lookup = repository.appointment_participant_location(
+                context,
+                target_name=route.target_person_name,
+                now_utc=now_utc,
+            )
+        except Exception:
+            return _result(route, TEMPORARY_ERROR_ANSWER, False, "Personal data service temporarily unavailable.")
+
+        if len(lookup.active_matches) > 1:
+            names = ", ".join(m.participant_name for m in lookup.active_matches)
+            return _result(
+                route,
+                f"You have active confirmed appointments with multiple people ({names}). Whose location would you like to check?",
+                True,
+                options=tuple(m.participant_name for m in lookup.active_matches),
+            )
+
+        if len(lookup.active_matches) == 1:
+            match = lookup.active_matches[0]
+            if match.last_known_location.display:
+                seen_text = _format_last_seen(match.last_seen, local_now)
+                room_label = match.last_known_location.room or match.last_known_location.display
+                answer = (
+                    f"{match.participant_name} was last seen at {match.last_known_location.display} "
+                    f"({seen_text}). Would you like directions to {room_label}?"
+                )
+                offer = NavigationTarget(label=room_label, location=match.last_known_location)
+                return _result(
+                    route,
+                    answer,
+                    True,
+                    navigation_offer=offer,
+                    options=("Yes, navigate there", "No"),
+                )
+            if match.scheduled_location.display:
+                sched_label = match.scheduled_location.room or match.scheduled_location.display
+                answer = (
+                    f"I don't have a recent campus sighting for {match.participant_name} yet. "
+                    f"Your confirmed appointment is scheduled at {match.scheduled_location.display}. "
+                    f"Would you like directions to {sched_label}?"
+                )
+                offer = NavigationTarget(label=sched_label, location=match.scheduled_location)
+                return _result(
+                    route,
+                    answer,
+                    True,
+                    navigation_offer=offer,
+                    options=("Yes, navigate there", "No"),
+                )
+            return _result(
+                route,
+                f"I don't have a recent campus sighting for {match.participant_name} yet, and no meeting room is set for your appointment.",
+                True,
+            )
+
+        if lookup.pending_or_outside_window:
+            upcoming = lookup.pending_or_outside_window[0]
+            lead_mins = max(0, int(getattr(rag_settings, "APPOINTMENT_LOCATION_LEAD_MINUTES", 60)))
+            if upcoming.status == "PENDING":
+                return _result(
+                    route,
+                    f"Your appointment with {upcoming.participant_name} is still pending confirmation. "
+                    f"Location sharing is only available for confirmed appointments.",
+                    False,
+                    "Appointment is not confirmed.",
+                )
+            if upcoming.scheduled_at is not None:
+                local_sched = _utc_to_campus(upcoming.scheduled_at)
+                when_str = local_sched.strftime("%I:%M %p").lstrip("0")
+                if local_sched.date() != local_now.date():
+                    when_str = f"{local_sched.strftime('%d %b')} at {when_str}"
+                return _result(
+                    route,
+                    f"Your confirmed appointment with {upcoming.participant_name} is scheduled for {when_str}. "
+                    f"Location sharing becomes available {lead_mins} minutes before the appointment starts.",
+                    False,
+                    "Appointment is outside the active location-sharing window.",
+                )
+
+        return _result(
+            route,
+            APPOINTMENT_LOCATION_DENIED_ANSWER,
+            False,
+            "No active confirmed appointment found with that user.",
+        )
 
     if route.intent in {PersonalIntent.APPOINTMENTS, PersonalIntent.NEXT_APPOINTMENT}:
         start = local_now

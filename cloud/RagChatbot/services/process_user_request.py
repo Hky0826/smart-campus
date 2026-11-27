@@ -48,6 +48,8 @@ from RagChatbot.services.chat_service import (
     _confirmed_navigation_label,
     _greeting_name,
     _rag_cache_key,
+    resolve_pending_nav_offer,
+    store_pending_nav_offer,
 )
 from RagChatbot.services.map_service import is_navigation_query
 from RagChatbot.utils.language_detection import detect_query_language
@@ -80,6 +82,7 @@ _FLASH_LITE_INTENT_MAP = {
     "NEXT_CLASS": PersonalIntent.NEXT_CLASS,
     "APPOINTMENTS": PersonalIntent.APPOINTMENTS,
     "NEXT_APPOINTMENT": PersonalIntent.NEXT_APPOINTMENT,
+    "APPOINTMENT_PARTICIPANT_LOCATION": PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION,
     "LOCATION": PersonalIntent.LOCATION,
     "PRIVACY_DENIED": PersonalIntent.PRIVACY_DENIED,
 }
@@ -332,9 +335,53 @@ def process_user_request(
         re.IGNORECASE,
     )
 
+    # Check pending opt-in navigation offer from an appointment location lookup
+    offer_decision, offered_label = resolve_pending_nav_offer(sanitized, resolved_session_id, user_id)
+    if offer_decision == "decline":
+        return _fixed_response(
+            "No problem. Let me know if you need anything else.",
+            "PERSONAL",
+            sanitized,
+            resolved_session_id,
+            user_id,
+            db,
+            intent="NAVIGATION_DECLINED",
+        )
+    if offer_decision == "confirm" and offered_label:
+        from RagChatbot.services.map_service import calculate_navigation
+        try:
+            navigation_data = calculate_navigation(f"where is {offered_label}", db=db, context=context)
+        except Exception as exc:
+            logger.warning("Live navigation routing failed: %s", type(exc).__name__)
+            navigation_data = None
+        answer = (navigation_data or {}).get("answer") or "Please tell me the unique destination you want to reach."
+        return _fixed_response(
+            answer,
+            "NAVIGATIONAL",
+            sanitized,
+            resolved_session_id,
+            user_id,
+            db,
+            intent="NAVIGATIONAL",
+            navigation=navigation_data,
+            options=(navigation_data or {}).get("options"),
+        )
+
+    # Check appointment-gated person location before room navigation steals "where is <name>"
+    person_loc_route = parse_personal_intent(sanitized, db=db)
+
     # Navigation, Greetings, and Out-of-Scope queries are resolved deterministically before calling any model.
     local_route = classify_query(sanitized, db=db)
-    if local_route.category == "EXIT":
+    if person_loc_route.intent == PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION:
+        classification = {
+            "safe": True,
+            "scope": "PERSONAL",
+            "route": "PERSONAL",
+            "intent": PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION.value,
+            "reason": None,
+            "clarification_question": None,
+        }
+    elif local_route.category == "EXIT":
         classification = {
             "safe": True,
             "scope": "IN_SCOPE",
@@ -452,7 +499,7 @@ def process_user_request(
     if allowed_levels is None:
         allowed_levels = _allowed_levels(user_id, db)
     if route == "PERSONAL":
-        personal_route = parse_personal_intent(sanitized)
+        personal_route = parse_personal_intent(sanitized, db=db)
         # The deterministic parser is the primary privacy boundary. For non-English
         # queries where regex cannot extract intent, trust Flash-Lite's structured intent.
         if personal_route.intent == PersonalIntent.UNKNOWN:
@@ -474,6 +521,8 @@ def process_user_request(
         personal_result = handle_personal_request(personal_route, context, db)
         if personal_result is None:
             return _result(status="error", route="PERSONAL", intent=intent, query=sanitized, response_text="Personal campus information is temporarily unavailable. Please try again later.", exact_response=True, error_message="Personal route returned no result.", response_scope="PERSONAL")
+        if personal_result.navigation_offer is not None:
+            store_pending_nav_offer(resolved_session_id, user_id, personal_result.navigation_offer.label)
         query_id = None
         if resolved_session_id is not None and user_id is not None:
             if fast_voice:
@@ -513,6 +562,7 @@ def process_user_request(
             response_scope=personal_result.response_scope,
             authentication_required=personal_result.authentication_required,
             navigation=navigation,
+            options=list(personal_result.options),
         )
 
     if route == "EXIT":

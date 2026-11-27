@@ -307,93 +307,29 @@ def update_timetable(timetable_id: int, time_in: schemas.TimetableUpdate, db: Se
 # APPOINTMENTS CRUD (SYSTEM_ADMIN or SUPER_ADMIN)
 # ==========================================
 @router.get("/appointments", response_model=List[schemas.AppointmentResponse])
-def list_appointments(db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    return db.query(Appointment).all()
+def list_appointments(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    q: Optional[str] = Query(None, max_length=120),
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    from app.services import appointment_service
+    return appointment_service.list_appointments(db, status_filter=status_filter, q=q)
 
 @router.post("/appointments", response_model=schemas.AppointmentResponse)
 def create_appointment(appt_in: schemas.AppointmentCreate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    # 1. Verify Guest (STUDENT or VISITOR)
-    guest = db.query(User).filter_by(user_id=appt_in.guest_user_id).first()
-    if not guest:
-        raise HTTPException(status_code=400, detail="Guest user not found")
-    if not user_has_any_role(guest, {"STUDENT", "VISITOR"}):
-        raise HTTPException(status_code=400, detail=f"Invalid Guest: User has role(s) {role_names(guest)}, must include STUDENT or VISITOR")
-        
-    # 2. Verify Host (LECTURER or STAFF)
-    host = db.query(User).filter_by(user_id=appt_in.host_user_id).first()
-    if not host:
-        raise HTTPException(status_code=400, detail="Host user not found")
-    if not user_has_any_role(host, {"LECTURER", "STAFF", "ADMIN"}):
-        raise HTTPException(status_code=400, detail=f"Invalid Host: User has role(s) {role_names(host)}, must include LECTURER, STAFF, or ADMIN")
-        
-    # 3. Check Host double-booking (UNIQUE(host_user_id, scheduled_at))
-    duplicate = db.query(Appointment).filter_by(
-        host_user_id=appt_in.host_user_id,
-        scheduled_at=appt_in.scheduled_at
-    ).first()
-    if duplicate:
-        raise HTTPException(
-            status_code=400, 
-            detail="Host is already booked at this exact scheduled date and time"
-        )
-        
-    appt = Appointment(
-        guest_user_id=appt_in.guest_user_id,
-        host_user_id=appt_in.host_user_id,
-        scheduled_at=appt_in.scheduled_at,
-        duration_minutes=appt_in.duration_minutes,
-        node_id=appt_in.node_id,
-        status=appt_in.status,
-        purpose=appt_in.purpose,
-        host_email=appt_in.host_email or host.email
-    )
-    db.add(appt)
-    db.flush()
-    # Appointment and separate host/guest audit rows share one transaction.
-    # Broker publication happens only after these rows are durable; a broker
-    # outage leaves explicit RETRYING records rather than a false QUEUED state.
-    body = f"You have a new appointment scheduled at {appt.scheduled_at} regarding: {appt.purpose or 'General Inquiry'}."
-    payloads = [
-        build_notification(recipient_user_id=guest.user_id, title="New Appointment Scheduled", body=body, appointment_id=appt.appointment_id),
-        build_notification(recipient_user_id=host.user_id, title="New Appointment Scheduled", body=body, appointment_id=appt.appointment_id),
-    ]
-    rows = [Notification(recipient_user_id=p.recipient_user_id, event_type=p.event_type, title=p.title, body=p.body, appointment_id=p.appointment_id, message_id=p.message_id, status="PENDING", attempt_count=0) for p in payloads]
-    db.add_all(rows)
-    db.commit()
-    broker = Broker()
-    for payload, row in zip(payloads, rows):
-        if broker.publish(payload.as_dict()):
-            row.status = "QUEUED"
-        else:
-            row.status = "RETRYING"
-            row.delivery_error = "Broker unavailable"
-            row.attempt_count = 1
-    db.commit()
-    
-    return appt
+    from app.services import appointment_service
+    return appointment_service.create_appointment(db, appt_in)
 
 @router.put("/appointments/{appointment_id}", response_model=schemas.AppointmentResponse)
 def update_appointment(appointment_id: int, appt_in: schemas.AppointmentUpdate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    appt = db.query(Appointment).filter_by(appointment_id=appointment_id).first()
-    if not appt:
-        raise HTTPException(status_code=404, detail="Appointment not found")
-        
-    appt_data = appt_in.model_dump(exclude_unset=True)
-    for field, val in appt_data.items():
-        setattr(appt, field, val)
-        
-    db.commit()
-    db.refresh(appt)
-    return appt
+    from app.services import appointment_service
+    return appointment_service.update_appointment(db, appointment_id, appt_in)
 
 @router.delete("/appointments/{appointment_id}")
 def delete_appointment(appointment_id: int, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    appt = db.query(Appointment).filter_by(appointment_id=appointment_id).first()
-    if not appt:
-        raise HTTPException(status_code=404, detail="Appointment not found")
-    db.delete(appt)
-    db.commit()
-    return {"detail": "Appointment deleted successfully"}
+    from app.services import appointment_service
+    return appointment_service.delete_appointment(db, appointment_id)
 
 # ==========================================
 # NOTIFICATIONS CRUD

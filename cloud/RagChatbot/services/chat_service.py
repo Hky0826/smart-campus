@@ -200,11 +200,66 @@ _ORDINAL_MAP: dict[str, int] = {
 }
 
 
+_PENDING_NAV_OFFERS: dict[tuple[int | None, int | None], tuple[float, str]] = {}
+_PENDING_NAV_OFFERS_LOCK = Lock()
+_PENDING_NAV_OFFER_TTL_SECONDS = 300.0
+
+_NAV_OFFER_AFFIRMATIVE_RE = re.compile(
+    r"^\s*(?:yes|yeah|yep|sure|ok|okay|please|yes[\s,]+please|yes[\s,]+navigate(?:\s+there)?|navigate(?:\s+there)?|take\s+me\s+there|show\s+me\s+(?:the\s+)?(?:way|directions?|route)|directions?\s+please|go\s+ahead|proceed|ya|boleh|好的|好|是的|带我去)\s*[.!。！]?\s*$",
+    re.IGNORECASE,
+)
+
+_NAV_OFFER_NEGATIVE_RE = re.compile(
+    r"^\s*(?:no|nope|nah|no[\s,]+thanks|no[\s,]+thank\s+you|no\s+need|not\s+now|cancel|never\s*mind|it'?s\s+ok(?:ay)?|tidak|tak\s+perlu|不用|不用了|不要|不了)\s*[.!。！]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def store_pending_nav_offer(session_id: int | None, user_id: int | None, label: str | None) -> None:
+    if not label or (session_id is None and user_id is None):
+        return
+    key = (session_id, user_id)
+    now = time.monotonic()
+    with _PENDING_NAV_OFFERS_LOCK:
+        # Evict expired entries lazily
+        expired = [k for k, (ts, _) in _PENDING_NAV_OFFERS.items() if now - ts > _PENDING_NAV_OFFER_TTL_SECONDS]
+        for k in expired:
+            _PENDING_NAV_OFFERS.pop(k, None)
+        _PENDING_NAV_OFFERS[key] = (now, label.strip())
+
+
+def resolve_pending_nav_offer(query: str, session_id: int | None, user_id: int | None) -> tuple[str | None, str | None]:
+    if session_id is None and user_id is None:
+        return None, None
+    key = (session_id, user_id)
+    now = time.monotonic()
+    with _PENDING_NAV_OFFERS_LOCK:
+        entry = _PENDING_NAV_OFFERS.get(key)
+        if not entry:
+            return None, None
+        ts, label = entry
+        if now - ts > _PENDING_NAV_OFFER_TTL_SECONDS:
+            _PENDING_NAV_OFFERS.pop(key, None)
+            return None, None
+        if _NAV_OFFER_AFFIRMATIVE_RE.match(query or ""):
+            _PENDING_NAV_OFFERS.pop(key, None)
+            return "confirm", label
+        if _NAV_OFFER_NEGATIVE_RE.match(query or ""):
+            _PENDING_NAV_OFFERS.pop(key, None)
+            return "decline", None
+    return None, None
+
+
 def _extract_candidates_from_response(response_text: str) -> list[str]:
     """Extract candidate destination names from an assistant prompt."""
     if not response_text:
         return []
     candidates: list[str] = []
+    # 0. "Would you like directions to <label>?"
+    match_offer = re.search(r"Would you like directions to\s+(?P<label>[^?？]+)", response_text, flags=re.IGNORECASE)
+    if match_offer:
+        candidates.append(match_offer.group("label").strip())
+        return candidates
     # 1. "Did you mean <label>?"
     match_single = re.search(r"(?:Did you mean|您是指|Adakah anda maksudkan)\s+(?P<label>[^?？]+)", response_text, flags=re.IGNORECASE)
     if match_single:
@@ -640,14 +695,69 @@ def process_chat(
     )
 
     # Fast-path intent routing & cache check:
-    # 1. Check navigation confirmation & personal intent locally
+    # 1. Check pending opt-in navigation offer & navigation confirmation & personal intent locally
     # 2. Check query router locally (~2ms regex)
     # 3. For greetings, capabilities, and out-of-scope queries: return fast response immediately
     # 4. For direct university RAG: check response cache, then skip the slow LLM planner entirely
-    confirmation_context = _confirmed_navigation_label(sanitized_query, db, session_id)
-    personal_intent_result = parse_personal_intent(sanitized_query)
+    offer_decision, offered_label = resolve_pending_nav_offer(sanitized_query, session_id, user_id)
+    if offer_decision == "decline":
+        response_time_ms = int((time.monotonic() - start_time) * 1000)
+        return ChatResponse(
+            answer="No problem. Let me know if you need anything else.",
+            citations=[],
+            access_granted=True,
+            status_message=None,
+            response_time_ms=response_time_ms,
+            query_id=None,
+            intent="NAVIGATION_DECLINED",
+            response_scope="PERSONAL",
+        )
+    confirmation_context = offered_label if offer_decision == "confirm" else _confirmed_navigation_label(
+        sanitized_query, db, session_id, chat_history=chat_history
+    )
+    personal_intent_result = parse_personal_intent(sanitized_query, db=db)
     detected_lang = detect_query_language(sanitized_query)
     is_non_english = detected_lang != "en"
+
+    # Fast-path 0: Appointment-gated person location lookup (must run before room navigation)
+    if confirmation_context is None and personal_intent_result.intent == PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION:
+        personal_res = handle_personal_request(personal_intent_result, context, db)
+        if personal_res is not None:
+            if personal_res.navigation_offer is not None:
+                store_pending_nav_offer(session_id, user_id, personal_res.navigation_offer.label)
+            response_time_ms = int((time.monotonic() - start_time) * 1000)
+            query_id = None
+            if session_id is not None and user_id is not None:
+                logged = log_personal_interaction(
+                    db,
+                    session_id=session_id,
+                    user_id=user_id,
+                    intent=personal_res.intent.value,
+                    response_time_ms=response_time_ms,
+                    is_navigational=False,
+                )
+                query_id = _safe_query_id(logged)
+            metrics.total_inference_ms = (time.monotonic() - start_time) * 1000.0
+            log_inference_metrics(
+                request_type="text",
+                user_id=user_id,
+                session_id=session_id,
+                query_text=sanitized_query,
+                metrics=metrics,
+                status="ok" if personal_res.access_granted else ("auth_required" if personal_res.authentication_required else "no_access"),
+            )
+            return ChatResponse(
+                answer=personal_res.answer,
+                citations=[],
+                access_granted=personal_res.access_granted,
+                status_message=personal_res.status_message,
+                response_time_ms=response_time_ms,
+                query_id=query_id,
+                intent=personal_res.intent.value,
+                response_scope=personal_res.response_scope,
+                personal_intent=personal_res.intent.value,
+                authentication_required=personal_res.authentication_required,
+            )
 
     # Fast-path 1: Direct in-memory & dense vector navigation (instant <50ms response)
     from RagChatbot.services.map_service import is_navigation_query
@@ -868,6 +978,8 @@ def process_chat(
         if planned.kind != "rag":
             response_time_ms = int((time.monotonic() - start_time) * 1000)
             if planned.kind == "personal" and planned.personal_result is not None:
+                if getattr(planned.personal_result, "navigation_offer", None) is not None:
+                    store_pending_nav_offer(session_id, user_id, planned.personal_result.navigation_offer.label)
                 logged_query_id = log_personal_interaction(
                     db,
                     session_id=session_id,
@@ -1068,10 +1180,65 @@ def process_chat_stream(
     )
 
     # Step 2.5: Fast-path routing & cache check
-    confirmation_context = _confirmed_navigation_label(sanitized_query, db, session_id)
-    personal_intent_result = parse_personal_intent(sanitized_query)
+    offer_decision, offered_label = resolve_pending_nav_offer(sanitized_query, session_id, user_id)
+    if offer_decision == "decline":
+        response_time_ms = int((time.monotonic() - start_time) * 1000)
+        decline_resp = ChatResponse(
+            answer="No problem. Let me know if you need anything else.",
+            citations=[],
+            access_granted=True,
+            status_message=None,
+            response_time_ms=response_time_ms,
+            query_id=None,
+            intent="NAVIGATION_DECLINED",
+            response_scope="PERSONAL",
+        )
+        for chunk in _split_stream_text(decline_resp.answer):
+            yield _sse_event("chunk", {"text": chunk})
+        yield _sse_event("done", decline_resp.model_dump(mode="json"))
+        return
+
+    confirmation_context = offered_label if offer_decision == "confirm" else _confirmed_navigation_label(
+        sanitized_query, db, session_id, chat_history=chat_history
+    )
+    personal_intent_result = parse_personal_intent(sanitized_query, db=db)
     detected_lang = detect_query_language(sanitized_query)
     is_non_english = detected_lang != "en"
+
+    # Fast-path 0: Appointment-gated person location lookup (must run before room navigation)
+    if confirmation_context is None and personal_intent_result.intent == PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION:
+        personal_res = handle_personal_request(personal_intent_result, context, db)
+        if personal_res is not None:
+            if personal_res.navigation_offer is not None:
+                store_pending_nav_offer(session_id, user_id, personal_res.navigation_offer.label)
+            response_time_ms = int((time.monotonic() - start_time) * 1000)
+            query_id = None
+            if session_id is not None and user_id is not None:
+                logged = log_personal_interaction(
+                    db,
+                    session_id=session_id,
+                    user_id=user_id,
+                    intent=personal_res.intent.value,
+                    response_time_ms=response_time_ms,
+                    is_navigational=False,
+                )
+                query_id = _safe_query_id(logged)
+            fast_resp = ChatResponse(
+                answer=personal_res.answer,
+                citations=[],
+                access_granted=personal_res.access_granted,
+                status_message=personal_res.status_message,
+                response_time_ms=response_time_ms,
+                query_id=query_id,
+                intent=personal_res.intent.value,
+                response_scope=personal_res.response_scope,
+                personal_intent=personal_res.intent.value,
+                authentication_required=personal_res.authentication_required,
+            )
+            for chunk in _split_stream_text(fast_resp.answer):
+                yield _sse_event("chunk", {"text": chunk})
+            yield _sse_event("done", fast_resp.model_dump(mode="json"))
+            return
 
     # Fast-path 1: Direct in-memory & dense vector navigation (instant <50ms response)
     from RagChatbot.services.map_service import is_navigation_query

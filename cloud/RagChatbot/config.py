@@ -40,6 +40,8 @@ class RagSettings:
     GOOGLE_CLOUD_TTS_API_KEY: str = os.getenv("GOOGLE_CLOUD_TTS_API_KEY", "")
     GOOGLE_CLOUD_PROJECT: str = os.getenv("GOOGLE_CLOUD_PROJECT", os.getenv("GCP_PROJECT", "")).strip()
     RAG_PERSONALISATION_ENABLED: bool = os.getenv("RAG_PERSONALISATION_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    APPOINTMENT_LOCATION_LEAD_MINUTES: int = int(os.getenv("APPOINTMENT_LOCATION_LEAD_MINUTES", "60"))
+    APPOINTMENT_LOCATION_GRACE_MINUTES: int = int(os.getenv("APPOINTMENT_LOCATION_GRACE_MINUTES", "0"))
     RAG_ACTIVE_SEMESTER: str = os.getenv("RAG_ACTIVE_SEMESTER", "").strip()
     RAG_ACTIVE_ACADEMIC_YEAR: str = os.getenv("RAG_ACTIVE_ACADEMIC_YEAR", "").strip()
     RAG_CAMPUS_TIMEZONE: str = os.getenv("RAG_CAMPUS_TIMEZONE", "Asia/Kuala_Lumpur").strip() or "Asia/Kuala_Lumpur"

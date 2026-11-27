@@ -121,6 +121,16 @@ _TOOLS: dict[str, ToolSpec] = {
     "get_my_next_class": _personal_spec("get_my_next_class", "Read the authenticated user's next class and its room.", "NEXT_CLASS", frozenset({"STUDENT", "LECTURER"})),
     "get_my_appointments": _personal_spec("get_my_appointments", "Read appointments owned by the authenticated user.", "APPOINTMENTS", frozenset({"STUDENT", "LECTURER", "STAFF", "ADMIN", "SUPER_ADMIN", "SYSTEM_ADMIN", "CONTENT_ADMIN"})),
     "get_my_next_appointment": _personal_spec("get_my_next_appointment", "Read the authenticated user's next appointment and location.", "NEXT_APPOINTMENT", frozenset({"STUDENT", "LECTURER", "STAFF", "ADMIN", "SUPER_ADMIN", "SYSTEM_ADMIN", "CONTENT_ADMIN"})),
+    "get_appointment_participant_location": ToolSpec(
+        "get_appointment_participant_location",
+        "Check the last known campus location of another user with whom the authenticated user has an active confirmed appointment.",
+        _schema({
+            "person_name": {"type": "string", "minLength": 1, "maxLength": 120},
+        }),
+        roles=frozenset({"STUDENT", "LECTURER", "STAFF", "VISITOR", "ADMIN", "SUPER_ADMIN", "SYSTEM_ADMIN", "CONTENT_ADMIN"}),
+        requires_authentication=True,
+        handler=lambda **kwargs: _handle_appointment_participant_location(**kwargs),
+    ),
     "retrieve_authorized_university_information": ToolSpec(
         "retrieve_authorized_university_information",
         "Retrieve ordinary university information using only documents authorized for the authenticated context.",
@@ -257,6 +267,32 @@ def _handle_personal(*, intent: str, date_scope: str | None = None, context, db)
     result = handle_personal_request(route, context, db)
     if result is None:
         return ToolResult(kind="error", answer="Personal campus information is temporarily unavailable. Please try again later.", status="error", access_granted=False, response_scope="PERSONAL", intent=intent)
+    navigation = None
+    if result.navigation_target:
+        navigation = {"label": result.navigation_target.label, "location": result.navigation_target.location.display}
+    return ToolResult(
+        kind="personal",
+        answer=result.answer,
+        personal_result=result,
+        navigation=navigation,
+        intent=result.intent.value,
+        status="ok" if result.access_granted else ("auth_required" if result.authentication_required else "no_access"),
+        access_granted=result.access_granted,
+        status_message=result.status_message,
+        authentication_required=result.authentication_required,
+        response_scope=result.response_scope,
+    )
+
+
+def _handle_appointment_participant_location(*, person_name: str | None = None, context, db) -> ToolResult:
+    route = PersonalRoute(
+        intent=PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION,
+        requires_authentication=True,
+        target_person_name=(person_name or "").strip() or None,
+    )
+    result = handle_personal_request(route, context, db)
+    if result is None:
+        return ToolResult(kind="error", answer="Personal campus information is temporarily unavailable. Please try again later.", status="error", access_granted=False, response_scope="PERSONAL", intent=PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION.value)
     navigation = None
     if result.navigation_target:
         navigation = {"label": result.navigation_target.label, "location": result.navigation_target.location.display}
