@@ -61,6 +61,21 @@ class Settings:
     ACCESS_COOKIE_NAME: str = "access_token"
     COOKIE_SECURE: bool = os.getenv("COOKIE_SECURE", "true").lower() in {"1", "true", "yes", "on"}
 
+    # Google SSO (University Google Workspace OAuth 2.0 / OIDC)
+    GOOGLE_CLIENT_ID: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    GOOGLE_CLIENT_SECRET: str = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    GOOGLE_REDIRECT_URI: str = os.getenv("GOOGLE_REDIRECT_URI", "").strip()
+    GOOGLE_ALLOWED_DOMAINS: tuple[str, ...] = tuple(
+        domain.strip().lower().lstrip("@")
+        for domain in os.getenv("GOOGLE_ALLOWED_DOMAINS", "").split(",")
+        if domain.strip()
+    )
+    GOOGLE_OAUTH_STATE_COOKIE_NAME: str = "google_oauth_state"
+
+    @property
+    def GOOGLE_SSO_ENABLED(self) -> bool:
+        return bool(self.GOOGLE_CLIENT_ID and self.GOOGLE_CLIENT_SECRET)
+
     def validate_security(self) -> None:
         if not math.isfinite(self.EDGE_ACCESS_PAD_THRESHOLD) or not 0.0 < self.EDGE_ACCESS_PAD_THRESHOLD <= 1.0:
             raise RuntimeError("EDGE_ACCESS_PAD_THRESHOLD must be greater than 0 and no more than 1")
