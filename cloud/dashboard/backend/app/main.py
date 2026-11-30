@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, FileResponse, PlainTextResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 
-from app.routers import auth, iam, rag, infrastructure, academics, references, embeddings
+from app.routers import auth, iam, rag, infrastructure, academics, references, embeddings, self_enroll
 from app.routers.edge_auth import router as edge_auth_router
 from sync.cloud_to_edge import cloud_sync_service as downstream_sync
 from sync.edge_to_cloud import cloud_sync_service as upstream_sync
@@ -78,6 +78,7 @@ def load_vector_store():
         ensure_device_provisioning_columns,
         ensure_kiosk_session_table,
         ensure_access_group_tables,
+        ensure_biometric_consent_table,
     )
     from RagChatbot.retrieval.vector_store import vector_store
     with SessionLocal() as db:
@@ -85,6 +86,7 @@ def load_vector_store():
         ensure_device_provisioning_columns(db)
         ensure_kiosk_session_table(db)
         ensure_access_group_tables(db)
+        ensure_biometric_consent_table(db)
         vector_store.load_from_db(db)
 
 # CORS Middleware Configuration
@@ -100,6 +102,7 @@ app.add_middleware(
 # Register API routers with '/api' prefix
 app.include_router(auth.router, prefix="/api")
 app.include_router(iam.router, prefix="/api")
+app.include_router(self_enroll.router, prefix="/api")
 app.include_router(embeddings.router, prefix="/api")
 app.include_router(rag.router, prefix="/api")
 app.include_router(infrastructure.router, prefix="/api")
@@ -141,6 +144,9 @@ if not os.path.exists(static_dir):
 @app.get("/dashboard", include_in_schema=False)
 @app.get("/dashboard/", include_in_schema=False)
 @app.get("/dashboard/{full_path:path}", include_in_schema=False)
+@app.get("/enroll", include_in_schema=False)
+@app.get("/enroll/", include_in_schema=False)
+@app.get("/enroll/{full_path:path}", include_in_schema=False)
 def dashboard_spa_fallback(full_path: str = ""):
     if os.path.isfile(vite_index_path):
         return FileResponse(vite_index_path)

@@ -379,6 +379,33 @@ export function UserDetailPage() {
               + Add / Update Pose
             </button>
           </div>
+          {biometrics.consent && (
+            <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div>
+                <span className="font-bold text-slate-700 dark:text-slate-200">Biometric Storage Consent: </span>
+                <StatusBadge
+                  variant={
+                    biometrics.consent.status === 'GRANTED'
+                      ? 'success'
+                      : biometrics.consent.status === 'WITHDRAWN'
+                      ? 'danger'
+                      : 'neutral'
+                  }
+                >
+                  {biometrics.consent.status === 'GRANTED'
+                    ? `Granted (${biometrics.consent.consent_version})`
+                    : biometrics.consent.status === 'WITHDRAWN'
+                    ? 'Withdrawn'
+                    : 'Not Recorded'}
+                </StatusBadge>
+              </div>
+              {(biometrics.consent.consented_at || biometrics.consent.withdrawn_at) && (
+                <span className="text-slate-500 font-mono">
+                  {formatDateTime(biometrics.consent.consented_at || biometrics.consent.withdrawn_at)}
+                </span>
+              )}
+            </div>
+          )}
           {biometrics.poses?.length > 0 ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               {biometrics.poses.map((p) => (

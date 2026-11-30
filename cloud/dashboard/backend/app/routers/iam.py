@@ -34,6 +34,15 @@ from app.services.rbac_resolver import (
     resolve_all_device_policies,
     resolve_all_node_policies,
 )
+from app.services.biometric_consent import get_latest_consent, serialize_consent_status
+from app.services.live_face_enrollment import (
+    ALL_VALID_LIVE_POSES,
+    clear_live_session,
+    live_enrollment_progress,
+    prepare_crops_for_commit,
+    process_live_frame,
+    start_live_session,
+)
 
 try:
     import sys as _sys
@@ -831,6 +840,8 @@ def get_user_detail(user_id: int, db: Session = Depends(get_db), current_admin=D
     for emb in user.embeddings or []:
         embeddings_by_pose.setdefault(emb.template_name, []).append(emb.model_name)
 
+    latest_consent = get_latest_consent(db, user.user_id)
+
     return {
         "user": summary,
         "biometrics": {
@@ -841,6 +852,7 @@ def get_user_detail(user_id: int, db: Session = Depends(get_db), current_admin=D
                 {"pose": pose, "models": sorted(set(models))}
                 for pose, models in sorted(embeddings_by_pose.items())
             ],
+            "consent": serialize_consent_status(latest_consent),
         },
         "recent_auth_logs": [
             {
@@ -2082,6 +2094,7 @@ def delete_admin(admin_id: str, db: Session = Depends(get_db), current_admin=Dep
     return {"detail": "Admin profile deleted successfully"}
 
 @router.post("/users/{user_id}/upload-photo")
+@router.post("/users/{user_id}/enroll-face", include_in_schema=False)
 def upload_user_face_photo(
     user_id: int,
     background_tasks: BackgroundTasks,
@@ -2090,7 +2103,7 @@ def upload_user_face_photo(
     db: Session = Depends(get_db),
     current_admin=Depends(verify_system_admin)
 ):
-    valid_poses = {"front", "left_30", "right_30", "left_60", "right_60", "slightly_up", "low_light"}
+    valid_poses = {"front", "left_30", "right_30", "left_60", "right_60", "slightly_up", "slightly_down", "low_light"}
     if pose not in valid_poses:
         raise HTTPException(status_code=400, detail=f"Invalid enrollment pose: {pose}")
 
@@ -2181,209 +2194,46 @@ def enroll_live_start(
     user = db.query(User).filter_by(user_id=user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-        
-    enrollment_sessions[user_id] = {}
+
+    start_live_session(user_id)
     return {"detail": "Live face enrollment session started. Temp data cleared."}
 
 
 @router.post("/users/{user_id}/enroll-live/frame")
 def enroll_live_frame(
     user_id: int,
-    target_pose: str,
+    target_pose: str = Query(...),
+    force_capture: bool = Query(False),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_admin=Depends(verify_system_admin)
 ):
+    if target_pose not in ALL_VALID_LIVE_POSES:
+        raise HTTPException(status_code=400, detail=f"Invalid target pose. Must be one of: {sorted(ALL_VALID_LIVE_POSES)}")
+
+    user = db.query(User).filter_by(user_id=user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
     try:
-        valid_poses = ["front", "left_30", "right_30", "left_60", "right_60", "slightly_up"]
-        if target_pose not in valid_poses:
-            raise HTTPException(status_code=400, detail=f"Invalid target pose. Must be one of: {valid_poses}")
+        file_bytes = _read_bounded(file.file, settings.MAX_BIOMETRIC_BYTES)
+        nparr = np.frombuffer(file_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None:
+            raise HTTPException(status_code=400, detail="Invalid image frame")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid image upload") from exc
 
-        user = db.query(User).filter_by(user_id=user_id).first()
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-
-        try:
-            file_bytes = _read_bounded(file.file, settings.MAX_BIOMETRIC_BYTES)
-            nparr = np.frombuffer(file_bytes, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            if img is None:
-                raise HTTPException(status_code=400, detail="Invalid image frame")
-        except HTTPException:
-            raise
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid image upload")
-
-        detector = get_yunet_detector()
-        try:
-            faces = detector.detect(img)
-        except Exception:
-            raise HTTPException(status_code=400, detail="Image processing failed")
-
-        if not faces:
-            return {
-                "success": False,
-                "guidance": "No face detected. Please look at the camera.",
-                "detected_pose": "none",
-                "yaw_ratio": 0.5,
-                "pitch_ratio": 0.4
-            }
-
-        faces.sort(key=lambda f: (f["bbox"][2] - f["bbox"][0]) * (f["bbox"][3] - f["bbox"][1]), reverse=True)
-        face = faces[0]
-        bbox = face["bbox"]
-        x1, y1, x2, y2 = [int(v) for v in bbox]
-        h_img, w_img = img.shape[:2]
-        x1 = max(0, x1)
-        y1 = max(0, y1)
-        x2 = min(w_img, x2)
-        y2 = min(h_img, y2)
-        crop = img[y1:y2, x1:x2]
-
-        if crop.size == 0:
-            return {
-                "success": False,
-                "guidance": "Face is out of bounds. Position yourself in the center.",
-                "detected_pose": "none",
-                "yaw_ratio": 0.5,
-                "pitch_ratio": 0.4
-            }
-
-        gray_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        blur_score = float(cv2.Laplacian(gray_crop, cv2.CV_64F).var())
-
-        w = x2 - x1
-        h = y2 - y1
-
-        if w < 100 or h < 100:
-            return {
-                "success": False,
-                "guidance": "Please move closer to the camera.",
-                "detected_pose": "unknown",
-                "yaw_ratio": 0.5,
-                "pitch_ratio": 0.4
-            }
-
-        if blur_score < 50.0:
-            return {
-                "success": False,
-                "guidance": "Hold still, the image is too blurry.",
-                "detected_pose": "unknown",
-                "yaw_ratio": 0.5,
-                "pitch_ratio": 0.4
-            }
-
-        landmarks = face["landmarks"]
-        # Sort eye coordinates so left_eye_x is always viewer's left (smaller x)
-        left_eye_x = float(min(landmarks[0][0], landmarks[1][0]))
-        right_eye_x = float(max(landmarks[0][0], landmarks[1][0]))
-        
-        left_eye_y = float(landmarks[0][1])
-        right_eye_y = float(landmarks[1][1])
-        
-        nose_x = float(landmarks[2][0])
-        nose_y = float(landmarks[2][1])
-        
-        eye_y = (left_eye_y + right_eye_y) / 2.0
-        mouth_y = (float(landmarks[3][1]) + float(landmarks[4][1])) / 2.0
-
-        denom_yaw = right_eye_x - left_eye_x
-        yaw_ratio = float((nose_x - left_eye_x) / denom_yaw if denom_yaw != 0 else 0.5)
-
-        denom_pitch = mouth_y - eye_y
-        pitch_ratio = float((nose_y - eye_y) / denom_pitch if denom_pitch != 0 else 0.5)
-
-        detected_pose = "unknown"
-        if pitch_ratio < 0.40:
-            detected_pose = "slightly_up"
-        else:
-            if yaw_ratio < 0.28:
-                detected_pose = "right_60"
-            elif yaw_ratio < 0.40:
-                detected_pose = "right_30"
-            elif yaw_ratio > 0.72:
-                detected_pose = "left_60"
-            elif yaw_ratio > 0.60:
-                detected_pose = "left_30"
-            else:
-                detected_pose = "front"
-
-        print(f"[DEBUG POSE] target={target_pose}, detected={detected_pose}, yaw={yaw_ratio:.3f}, pitch={pitch_ratio:.3f}, blur={blur_score:.1f}")
-
-        if detected_pose != target_pose:
-            guidance = "Look straight at the camera."
-            if target_pose == "front":
-                if detected_pose in ["left_30", "left_60"]:
-                    guidance = "Turn your face slightly to the right."
-                elif detected_pose in ["right_30", "right_60"]:
-                    guidance = "Turn your face slightly to the left."
-                elif detected_pose == "slightly_up":
-                    guidance = "Tilt your head down."
-            elif target_pose == "left_30":
-                if detected_pose == "front":
-                    guidance = "Turn your face slightly to the left."
-                elif detected_pose == "left_60":
-                    guidance = "Turn your face slightly to the right."
-                else:
-                    guidance = "Look straight and turn slightly left."
-            elif target_pose == "left_60":
-                if detected_pose in ["front", "left_30"]:
-                    guidance = "Turn your face further to the left."
-                else:
-                    guidance = "Look straight and turn further left."
-            elif target_pose == "right_30":
-                if detected_pose == "front":
-                    guidance = "Turn your face slightly to the right."
-                elif detected_pose == "right_60":
-                    guidance = "Turn your face slightly to the left."
-                else:
-                    guidance = "Look straight and turn slightly right."
-            elif target_pose == "right_60":
-                if detected_pose in ["front", "right_30"]:
-                    guidance = "Turn your face further to the right."
-                else:
-                    guidance = "Look straight and turn further right."
-            elif target_pose == "slightly_up":
-                if detected_pose == "front":
-                    guidance = "Tilt your head up."
-                else:
-                    guidance = "Look straight and tilt your head up."
-
-            return {
-                "success": False,
-                "guidance": guidance,
-                "detected_pose": detected_pose,
-                "yaw_ratio": yaw_ratio,
-                "pitch_ratio": pitch_ratio
-            }
-
-        aligned_crop = extract_aligned_face(img, face)
-
-        if user_id not in enrollment_sessions:
-            enrollment_sessions[user_id] = {}
-
-        existing_crop = enrollment_sessions[user_id].get(target_pose)
-        aligned_gray = cv2.cvtColor(aligned_crop, cv2.COLOR_BGR2GRAY)
-        aligned_blur_score = cv2.Laplacian(aligned_gray, cv2.CV_64F).var()
-        if existing_crop is None:
-            enrollment_sessions[user_id][target_pose] = aligned_crop
-        else:
-            existing_gray = cv2.cvtColor(existing_crop, cv2.COLOR_BGR2GRAY)
-            existing_blur = cv2.Laplacian(existing_gray, cv2.CV_64F).var()
-            if aligned_blur_score > existing_blur:
-                enrollment_sessions[user_id][target_pose] = aligned_crop
-
-        return {
-            "success": True,
-            "guidance": f"Excellent! Pose '{target_pose}' captured successfully.",
-            "detected_pose": detected_pose,
-            "yaw_ratio": yaw_ratio,
-            "pitch_ratio": pitch_ratio
-        }
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise e
+    detector = get_yunet_detector()
+    return process_live_frame(
+        user_id=user_id,
+        target_pose=target_pose,
+        img=img,
+        detector=detector,
+        force_capture=force_capture,
+    )
 
 
 @router.get("/users/{user_id}/enroll-live/progress")
@@ -2391,7 +2241,7 @@ def enroll_live_progress(
     user_id: int,
     current_admin=Depends(verify_system_admin)
 ):
-    return {"progress": enrollment_progress.get(user_id, 0)}
+    return {"progress": live_enrollment_progress.get(user_id, 0)}
 
 
 @router.post("/users/{user_id}/enroll-live/complete")
@@ -2401,34 +2251,21 @@ def enroll_live_complete(
     db: Session = Depends(get_db),
     current_admin=Depends(verify_system_admin)
 ):
-    enrollment_progress[user_id] = 0
+    live_enrollment_progress[user_id] = 10
     try:
-        session_data = enrollment_sessions.get(user_id)
-        if not session_data:
-            raise HTTPException(status_code=400, detail="No active enrollment session. Start live enrollment first.")
-
-        required_poses = ["front"]
-        missing = [p for p in required_poses if p not in session_data]
-        if missing:
-            raise HTTPException(status_code=400, detail="Please capture a front-facing image first.")
-
         user = db.query(User).filter_by(user_id=user_id).first()
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
 
-        front_crop = session_data["front"]
-        low_light_crop = np.clip(front_crop.astype(np.float32) * 0.4, 0, 255).astype(np.uint8)
-        session_data["low_light"] = low_light_crop
+        try:
+            crops = prepare_crops_for_commit(user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        all_poses = ["front", "left_30", "right_30", "left_60", "right_60", "slightly_up", "low_light"]
-        poses = [p for p in all_poses if p in session_data]
-        for idx, pose in enumerate(poses):
-            # Update progress
-            enrollment_progress[user_id] = int((idx + 1) / len(poses) * 100)
-
-        _replace_user_enrollment(db, user, {pose: session_data[pose] for pose in poses})
-
-        enrollment_sessions.pop(user_id, None)
+        live_enrollment_progress[user_id] = 55
+        _replace_user_enrollment(db, user, crops)
+        live_enrollment_progress[user_id] = 100
+        clear_live_session(user_id)
 
         if _PUSH_SYNC_AVAILABLE and _push_sync_to_all_edges is not None:
             background_tasks.add_task(_push_sync_to_all_edges)
@@ -2436,10 +2273,11 @@ def enroll_live_complete(
         return {
             "detail": "Live face enrollment completed successfully.",
             "face_enrolled": user.face_enrolled,
+            "enrolled_poses": sorted(crops.keys()),
             "imagepath": user.imagepath
         }
     finally:
-        enrollment_progress.pop(user_id, None)
+        live_enrollment_progress.pop(user_id, None)
 
 
 @router.post("/users/{user_id}/enroll-video")

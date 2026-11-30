@@ -13,6 +13,7 @@ from app.models.models import (
     Role, User, Admin, Building, Floorplan, Node, Edge, Department, Faculty, Programme, Staff, UserRole,
     Device, DeviceRBAC, NodeRBAC, SpeechLanguage, SpeechAdaptationPhrase, KioskSession,
     AccessGroup, AccessGroupRole, AccessGroupUser, NodeAccessGroup, DeviceAccessGroup, NodeUserAccess, DeviceUserAccess,
+    BiometricConsentRecord,
 )
 from app.core.security import get_password_hash, validate_strong_password
 
@@ -455,6 +456,15 @@ def ensure_access_group_tables(db=None) -> None:
         )
     except Exception as exc:
         print(f"Note: access_groups tables check: {exc}")
+
+
+def ensure_biometric_consent_table(db=None) -> None:
+    """Idempotently create the biometric_consent_records table for PDPA/GDPR consent tracking."""
+    try:
+        bind = db.get_bind() if db is not None else engine
+        Base.metadata.create_all(bind=bind, tables=[BiometricConsentRecord.__table__])
+    except Exception as exc:
+        print(f"Note: biometric_consent_records table check: {exc}")
 
 
 def main():

@@ -10,7 +10,11 @@ from app.core.config import settings
 
 class CSRFMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.cookies.get(settings.ACCESS_COOKIE_NAME):
+        has_auth_cookie = bool(
+            request.cookies.get(settings.ACCESS_COOKIE_NAME)
+            or request.cookies.get(settings.PORTAL_ACCESS_COOKIE_NAME)
+        )
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and has_auth_cookie:
             expected = request.cookies.get(settings.CSRF_COOKIE_NAME)
             supplied = request.headers.get("X-CSRF-Token")
             if not expected or not supplied or not hmac.compare_digest(expected, supplied):

@@ -207,6 +207,15 @@ export function LoginPage() {
             <span>{submitting ? 'Signing in...' : 'Sign In'}</span>
           </button>
         </form>
+
+        <div className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-800 text-center">
+          <a
+            href="/enroll"
+            className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+          >
+            Student or Staff? Register your Face ID &rarr;
+          </a>
+        </div>
       </div>
     </div>
   );

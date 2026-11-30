@@ -137,6 +137,7 @@ class User(Base):
     
     images = relationship("UserImage", back_populates="user", cascade="all, delete-orphan")
     embeddings = relationship("UserFaceEmbedding", back_populates="user", cascade="all, delete-orphan")
+    biometric_consents = relationship("BiometricConsentRecord", back_populates="user", cascade="all, delete-orphan")
     
     @property
     def full_name(self) -> str:
@@ -892,6 +893,28 @@ class KioskSession(Base):
     map_context = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     expires_at = Column(DateTime, nullable=False, index=True)
+
+
+class BiometricConsentRecord(Base):
+    """Immutable audit log of explicit user consent (and withdrawals) for biometric face storage."""
+    __tablename__ = "biometric_consent_records"
+
+    consent_id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, index=True)
+    consent_version = Column(String(32), nullable=False)
+    policy_sha256 = Column(String(64), nullable=False)
+    purpose = Column(String(120), nullable=False, default="CAMPUS_ACCESS_CONTROL_AND_IDENTITY_VERIFICATION")
+    status = Column(Enum("GRANTED", "WITHDRAWN"), nullable=False)
+    acknowledgements = Column(JSON, nullable=True)
+    ip_address = Column(String(64), nullable=True)
+    user_agent = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+    user = relationship("User", back_populates="biometric_consents")
+
+    __table_args__ = (
+        Index("ix_biometric_consent_user_created", "user_id", "created_at"),
+    )
 
 
 class DeletedUser(Base):

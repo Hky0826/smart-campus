@@ -94,6 +94,59 @@ def _issue_admin_session(admin: Admin, response: Response, db: Session) -> None:
     )
 
 
+def _issue_portal_session(user: User, response: Response, db: Session) -> None:
+    """Create a scoped USER_PORTAL JWTSession and set HttpOnly portal + CSRF cookies."""
+    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    session_uuid = uuid.uuid4().hex
+    jti = uuid.uuid4().hex
+    expires_at = datetime.utcnow() + access_token_expires
+
+    session = JWTSession(
+        user_id=user.user_id,
+        token_hash="pending",
+        issued_at=datetime.utcnow(),
+        expires_at=expires_at,
+        is_revoked=False,
+        session_uuid=session_uuid,
+        jti=jti,
+        principal_type="USER_PORTAL",
+    )
+    db.add(session)
+    db.flush()
+    access_token = create_access_token(
+        data={
+            "sub": str(user.user_id),
+            "user_id": user.user_id,
+            "email": user.email,
+            "principal_type": "USER_PORTAL",
+        },
+        expires_delta=access_token_expires,
+        session_uuid=session_uuid,
+        jti=jti,
+    )
+    session.token_hash = get_sha256_hash(access_token)
+    db.commit()
+    max_age = int(access_token_expires.total_seconds())
+    response.set_cookie(
+        settings.PORTAL_ACCESS_COOKIE_NAME,
+        access_token,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+        max_age=max_age,
+        path="/",
+    )
+    response.set_cookie(
+        settings.CSRF_COOKIE_NAME,
+        new_csrf_token(),
+        httponly=False,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+        max_age=max_age,
+        path="/",
+    )
+
+
 def _domain_matches_allowed(domain: str, allowed_domains: tuple[str, ...]) -> bool:
     if not allowed_domains:
         return True
@@ -167,13 +220,14 @@ def google_sso_config():
 
 
 @router.get("/google/login")
-def google_login(request: Request, origin: str | None = None):
+def google_login(request: Request, origin: str | None = None, flow: str = "admin"):
     if not settings.GOOGLE_SSO_ENABLED:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Google SSO is not configured on this server",
         )
 
+    normalized_flow = "portal" if (flow or "").strip().lower() == "portal" else "admin"
     settings.validate_security()
     redirect_uri = settings.GOOGLE_REDIRECT_URI or str(request.url_for("google_callback"))
     return_origin = _resolve_return_origin(request, origin)
@@ -195,6 +249,7 @@ def google_login(request: Request, origin: str | None = None):
             "code_verifier": code_verifier,
             "redirect_uri": redirect_uri,
             "return_origin": return_origin,
+            "flow": normalized_flow,
             "iat": now,
             "exp": now + timedelta(seconds=GOOGLE_STATE_TTL_SECONDS),
         },
@@ -240,9 +295,10 @@ def google_callback(
     ip_address = client_ip(request, settings.TRUSTED_PROXY_IPS)
     enforce_limit(f"google-sso:{ip_address}", 30, 900)
 
-    def _error_redirect(error_code: str, return_origin: str = "") -> RedirectResponse:
+    def _error_redirect(error_code: str, return_origin: str = "", flow: str = "admin") -> RedirectResponse:
+        error_path = "/enroll" if flow == "portal" else "/"
         resp = RedirectResponse(
-            url=_sso_redirect_url(return_origin, "/", error_code=error_code),
+            url=_sso_redirect_url(return_origin, error_path, error_code=error_code),
             status_code=status.HTTP_302_FOUND,
         )
         resp.delete_cookie(settings.GOOGLE_OAUTH_STATE_COOKIE_NAME, path="/api/auth/google")
@@ -266,9 +322,10 @@ def google_callback(
         return _error_redirect("invalid_state")
 
     return_origin = str(state_payload.get("return_origin") or "")
+    flow = "portal" if str(state_payload.get("flow") or "") == "portal" else "admin"
     if error:
         logger.warning("google_sso_provider_error error=%s", error)
-        return _error_redirect("access_denied" if error == "access_denied" else "oauth_failed", return_origin)
+        return _error_redirect("access_denied" if error == "access_denied" else "oauth_failed", return_origin, flow)
 
     expected_state = str(state_payload.get("state") or "")
     expected_nonce = str(state_payload.get("nonce") or "")
@@ -276,31 +333,31 @@ def google_callback(
     redirect_uri = str(state_payload.get("redirect_uri") or "")
 
     if not code or not state or not expected_state or not hmac.compare_digest(state, expected_state):
-        return _error_redirect("invalid_state", return_origin)
+        return _error_redirect("invalid_state", return_origin, flow)
 
     try:
         token_data = _exchange_google_code(code, code_verifier, redirect_uri)
         raw_id_token = token_data.get("id_token")
         if not raw_id_token:
-            return _error_redirect("oauth_failed", return_origin)
+            return _error_redirect("oauth_failed", return_origin, flow)
         claims = _verify_google_id_token(raw_id_token)
     except Exception as exc:
         logger.warning("google_sso_verification_failed error=%s", exc.__class__.__name__)
-        return _error_redirect("oauth_failed", return_origin)
+        return _error_redirect("oauth_failed", return_origin, flow)
 
     if claims.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}:
-        return _error_redirect("oauth_failed", return_origin)
+        return _error_redirect("oauth_failed", return_origin, flow)
 
     token_nonce = str(claims.get("nonce") or "")
     if not expected_nonce or not token_nonce or not hmac.compare_digest(token_nonce, expected_nonce):
-        return _error_redirect("invalid_state", return_origin)
+        return _error_redirect("invalid_state", return_origin, flow)
 
     if claims.get("email_verified") is not True:
-        return _error_redirect("email_unverified", return_origin)
+        return _error_redirect("email_unverified", return_origin, flow)
 
     email = str(claims.get("email") or "").strip().lower()
     if "@" not in email:
-        return _error_redirect("oauth_failed", return_origin)
+        return _error_redirect("oauth_failed", return_origin, flow)
 
     email_domain = email.rsplit("@", 1)[-1]
     hosted_domain = str(claims.get("hd") or "").strip().lower()
@@ -313,7 +370,26 @@ def google_callback(
                 email_domain,
                 hosted_domain or "<none>",
             )
-            return _error_redirect("domain_not_allowed", return_origin)
+            return _error_redirect("domain_not_allowed", return_origin, flow)
+
+    if flow == "portal":
+        user = db.query(User).filter(func.lower(User.email) == email).first()
+        if not user:
+            logger.warning(
+                "google_sso_portal_user_not_found account_hash=%s",
+                hashlib.sha256(email.encode()).hexdigest()[:16],
+            )
+            return _error_redirect("not_registered", return_origin, flow)
+        if not user.is_active:
+            return _error_redirect("account_inactive", return_origin, flow)
+
+        response = RedirectResponse(
+            url=_sso_redirect_url(return_origin, "/enroll"),
+            status_code=status.HTTP_302_FOUND,
+        )
+        response.delete_cookie(settings.GOOGLE_OAUTH_STATE_COOKIE_NAME, path="/api/auth/google")
+        _issue_portal_session(user, response, db)
+        return response
 
     admin = (
         db.query(Admin)
@@ -326,10 +402,10 @@ def google_callback(
             "google_sso_not_admin account_hash=%s",
             hashlib.sha256(email.encode()).hexdigest()[:16],
         )
-        return _error_redirect("not_registered", return_origin)
+        return _error_redirect("not_registered", return_origin, flow)
 
     if not admin.user.is_active:
-        return _error_redirect("account_inactive", return_origin)
+        return _error_redirect("account_inactive", return_origin, flow)
 
     response = RedirectResponse(
         url=_sso_redirect_url(return_origin, "/dashboard/overview"),

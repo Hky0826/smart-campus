@@ -59,6 +59,7 @@ class Settings:
     MAX_AI_CONCURRENCY: int = int(os.getenv("MAX_AI_CONCURRENCY", "8"))
     CSRF_COOKIE_NAME: str = "csrf_token"
     ACCESS_COOKIE_NAME: str = "access_token"
+    PORTAL_ACCESS_COOKIE_NAME: str = "portal_access_token"
     COOKIE_SECURE: bool = os.getenv("COOKIE_SECURE", "true").lower() in {"1", "true", "yes", "on"}
 
     # Google SSO (University Google Workspace OAuth 2.0 / OIDC)

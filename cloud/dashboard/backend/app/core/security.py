@@ -148,3 +148,56 @@ def verify_content_admin(admin: Admin = Depends(get_current_admin)):
             detail="Unprivileged access: CONTENT_ADMIN level required"
         )
     return admin
+
+
+def _portal_token_from_request(request: Request) -> str | None:
+    cookie = request.cookies.get(settings.PORTAL_ACCESS_COOKIE_NAME)
+    if cookie:
+        return cookie
+    header = request.headers.get("Authorization", "")
+    if header.lower().startswith("bearer "):
+        return header[7:].strip()
+    return None
+
+
+def get_current_portal_user(request: Request, db: Session = Depends(get_db)) -> User:
+    """Authenticate a regular university user signed in via Google SSO to the Face ID portal."""
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Please sign in with your university Google account",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    token = _portal_token_from_request(request)
+    if not token:
+        raise credentials_exception
+    try:
+        settings.validate_security()
+        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        user_id_raw = payload.get("sub")
+        jti = payload.get("jti")
+        session_uuid = payload.get("session_id")
+        if user_id_raw is None or not jti or not session_uuid or payload.get("principal_type") != "USER_PORTAL":
+            raise credentials_exception
+        user_id = int(user_id_raw)
+    except (jwt.PyJWTError, ValueError, TypeError):
+        raise credentials_exception
+
+    session = db.query(JWTSession).filter_by(
+        jti=jti,
+        session_uuid=session_uuid,
+        principal_type="USER_PORTAL",
+        is_revoked=False,
+    ).first()
+    if not session or session.expires_at < datetime.utcnow():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Your session has expired. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    user = db.query(User).filter_by(user_id=user_id).first()
+    if not user or session.user_id != user.user_id:
+        raise credentials_exception
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account is deactivated")
+    return user

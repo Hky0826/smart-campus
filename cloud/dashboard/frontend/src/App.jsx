@@ -21,6 +21,7 @@ import { ChatbotLogsPage } from './pages/ChatbotLogsPage';
 import { SpeechConfigPage } from './pages/SpeechConfigPage';
 import { AcademicsPage } from './pages/AcademicsPage';
 import { AppointmentsPage } from './pages/AppointmentsPage';
+import { SelfEnrollPortalPage } from './pages/SelfEnrollPortalPage';
 
 const CampusMapPage = lazy(() => import('./pages/CampusMapPage'));
 
@@ -123,11 +124,19 @@ export default function App() {
     <ThemeProvider>
       <QueryClientProvider client={queryClient}>
         <ToastProvider>
-          <AuthProvider>
-            <BrowserRouter>
-              <AuthenticatedRoutes />
-            </BrowserRouter>
-          </AuthProvider>
+          <BrowserRouter>
+            <Routes>
+              <Route path="/enroll/*" element={<SelfEnrollPortalPage />} />
+              <Route
+                path="*"
+                element={
+                  <AuthProvider>
+                    <AuthenticatedRoutes />
+                  </AuthProvider>
+                }
+              />
+            </Routes>
+          </BrowserRouter>
         </ToastProvider>
       </QueryClientProvider>
     </ThemeProvider>
