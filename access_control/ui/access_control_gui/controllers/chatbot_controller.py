@@ -296,7 +296,7 @@ class _LiveDuplexWorker(QThread):
             return "stopped"
 
         try:
-            async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
+            async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20, close_timeout=1.5) as ws:
                 self._ws = ws
                 self.listeningChanged.emit(True)
 
@@ -766,6 +766,30 @@ class _LiveDuplexWorker(QThread):
 
     def stop(self) -> None:
         self._stop_requested.set()
+        loop = self._loop
+        play_queue = self._audio_play_queue
+        ws = self._ws
+        if loop is not None and not loop.is_closed():
+            def _wake_and_close() -> None:
+                if play_queue is not None:
+                    while not play_queue.empty():
+                        try:
+                            play_queue.get_nowait()
+                        except Exception:
+                            break
+                    try:
+                        play_queue.put_nowait(None)
+                    except Exception:
+                        pass
+                if ws is not None:
+                    try:
+                        asyncio.create_task(ws.close())
+                    except Exception:
+                        pass
+            try:
+                loop.call_soon_threadsafe(_wake_and_close)
+            except Exception:
+                pass
 
     def stop_audio_playback(self) -> None:
         play_queue = self._audio_play_queue
@@ -849,6 +873,7 @@ class ChatbotController(QObject):
         super().__init__()
         self._api = api
         self._worker: _LiveDuplexWorker | None = None
+        self._retiring_workers: list[_LiveDuplexWorker] = []
         self._listening = False
         self._busy = False
         self._speaking = False
@@ -937,12 +962,45 @@ class ChatbotController(QObject):
         self.transcribedTextChanged.emit()
         self.ragStatusChanged.emit()
 
+    def _disconnect_worker_ui_signals(self, worker: _LiveDuplexWorker) -> None:
+        """Detach UI signals from a retiring worker so late events cannot leak into a new session."""
+        for sig in (
+            worker.listeningChanged,
+            worker.busyChanged,
+            worker.speechStateChanged,
+            worker.userAudioLevelChanged,
+            worker.assistantAudioLevelChanged,
+            worker.userTranscriptReceived,
+            worker.textChunkReceived,
+            worker.ragStatusChanged,
+            worker.navigationReceived,
+            worker.citationsReceived,
+            worker.optionsReceived,
+            worker.turnCompleted,
+            worker.responseReceived,
+            worker.exitRequested,
+            worker.errorOccurred,
+        ):
+            try:
+                sig.disconnect()
+            except Exception:
+                pass
+
     @Slot()
-    def stopVoiceLoop(self) -> None:
-        if self._worker:
-            self._worker.stop()
-            self._worker.wait(1000)
+    def stopVoiceLoop(self, wait_ms: int = 0) -> None:
+        worker = self._worker
+        if worker is not None:
             self._worker = None
+            self._disconnect_worker_ui_signals(worker)
+            if worker.isRunning():
+                if worker not in self._retiring_workers:
+                    self._retiring_workers.append(worker)
+                worker.stop()
+                if wait_ms > 0:
+                    worker.wait(wait_ms)
+            else:
+                worker.stop()
+                worker.deleteLater()
         self._set_listening(False)
         self._set_busy(False)
         self._set_speaking(False)
@@ -1134,11 +1192,21 @@ class ChatbotController(QObject):
         self.triggerLiveGreeting()
 
     def shutdown(self) -> None:
-        self.stopVoiceLoop()
+        self.stopVoiceLoop(wait_ms=2000)
+        for worker in list(self._retiring_workers):
+            if worker.isRunning():
+                worker.stop()
+                worker.wait(2000)
+            if not worker.isRunning():
+                if worker in self._retiring_workers:
+                    self._retiring_workers.remove(worker)
+                worker.deleteLater()
 
     def _cleanup_worker(self, worker: _LiveDuplexWorker) -> None:
         if self._worker is worker:
             self._worker = None
+        if worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
         worker.deleteLater()
 
     @Slot(bool)

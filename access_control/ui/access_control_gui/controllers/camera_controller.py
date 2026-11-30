@@ -220,6 +220,9 @@ class CameraCaptureThread(QThread):
         self._running = False
         self._latest_jpeg = b""
         self._jpeg_lock = threading.Lock()
+        self._roi_lock = threading.Lock()
+        self._face_roi: list[int] | None = None
+        self._face_roi_dirty = False
 
     def run(self) -> None:
         if cv2 is None:
@@ -244,6 +247,17 @@ class CameraCaptureThread(QThread):
         counter = 0
         try:
             while self._running:
+                if self._face_roi_dirty:
+                    with self._roi_lock:
+                        roi = list(self._face_roi) if self._face_roi is not None else None
+                        self._face_roi_dirty = False
+                    set_roi = getattr(capture, "set_face_roi", None)
+                    if callable(set_roi):
+                        try:
+                            set_roi(roi)
+                        except Exception:
+                            pass
+
                 ok, frame = capture.read()
                 if not ok or frame is None:
                     self.errorChanged.emit("Camera frame capture failed.")
@@ -277,6 +291,11 @@ class CameraCaptureThread(QThread):
     def latest_jpeg(self) -> bytes:
         with self._jpeg_lock:
             return bytes(self._latest_jpeg)
+
+    def set_face_roi(self, bbox: list[int] | None) -> None:
+        with self._roi_lock:
+            self._face_roi = list(bbox) if bbox and len(bbox) >= 4 else None
+            self._face_roi_dirty = True
 
     def _connect_camera(self) -> tuple[Any | None, str | int | None]:
         for camera in self._cameras:
@@ -326,6 +345,9 @@ class CameraController(QObject):
 
     def latest_jpeg(self) -> bytes:
         return self._thread.latest_jpeg()
+
+    def set_face_roi(self, bbox: list[int] | None) -> None:
+        self._thread.set_face_roi(bbox)
 
     @Slot(int, int, int)
     def _on_frame_ready(self, counter: int, width: int, height: int) -> None:

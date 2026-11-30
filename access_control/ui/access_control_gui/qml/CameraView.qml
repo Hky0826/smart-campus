@@ -7,6 +7,7 @@ Item {
     property int videoWidth: 0
     property int videoHeight: 0
     property var boxes: []
+    property string mode: "idle"
     property bool preserveAspectFit: false
 
     x: minimized ? 10 : 0
@@ -62,8 +63,11 @@ Item {
             radius: root.minimized ? 4 : 6
             color: "transparent"
             border.width: root.minimized ? 2 : 3
-            border.color: "#5eead4"
+            border.color: root.mode === "access-granted" ? "#22c55e"
+                        : (root.mode === "access-denied" ? "#ef4444" : "#5eead4")
             visible: mapped.width > 0 && mapped.height > 0
+
+            Behavior on border.color { ColorAnimation { duration: 150 } }
         }
     }
 

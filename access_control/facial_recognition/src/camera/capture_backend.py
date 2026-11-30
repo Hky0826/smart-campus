@@ -6,6 +6,7 @@ import glob
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any, Optional, Tuple
 
@@ -22,13 +23,16 @@ DEFAULT_CONTRAST = float(os.getenv("EDGE_CAMERA_CONTRAST", "1.0"))
 DEFAULT_AUTO_EXPOSURE = os.getenv("EDGE_CAMERA_AUTO_EXPOSURE", "true").strip().lower() in {"1", "true", "yes", "on"}
 DEFAULT_AE_METERING_MODE = int(os.getenv("EDGE_CAMERA_AE_METERING_MODE", "0"))  # 0 = CentreWeighted
 DEFAULT_AE_EXPOSURE_MODE = int(os.getenv("EDGE_CAMERA_AE_EXPOSURE_MODE", "0"))  # 0 = Normal auto-exposure
-DEFAULT_AE_CONSTRAINT_MODE = int(os.getenv("EDGE_CAMERA_AE_CONSTRAINT_MODE", "1"))  # 1 = Highlight (prevents overexposure)
+DEFAULT_AE_CONSTRAINT_MODE = int(os.getenv("EDGE_CAMERA_AE_CONSTRAINT_MODE", "0"))  # 0 = Normal (avoids crushing backlit faces)
 DEFAULT_AE_TARGET_LUMA = float(os.getenv("EDGE_CAMERA_AE_TARGET_LUMA", "128.0"))
-DEFAULT_AE_TOLERANCE = float(os.getenv("EDGE_CAMERA_AE_TOLERANCE", "18.0"))
-DEFAULT_AE_INTERVAL_SECONDS = float(os.getenv("EDGE_CAMERA_AE_INTERVAL_SECONDS", "0.4"))
-DEFAULT_AE_MIN_EV = float(os.getenv("EDGE_CAMERA_AE_MIN_EV", "-2.5"))
-DEFAULT_AE_MAX_EV = float(os.getenv("EDGE_CAMERA_AE_MAX_EV", "1.5"))
-DEFAULT_AE_MAX_CLIP_RATIO = float(os.getenv("EDGE_CAMERA_AE_MAX_CLIP_RATIO", "0.08"))
+DEFAULT_AE_TOLERANCE = float(os.getenv("EDGE_CAMERA_AE_TOLERANCE", "20.0"))
+DEFAULT_AE_INTERVAL_SECONDS = float(os.getenv("EDGE_CAMERA_AE_INTERVAL_SECONDS", "0.75"))
+DEFAULT_AE_MIN_EV = float(os.getenv("EDGE_CAMERA_AE_MIN_EV", "-1.8"))
+DEFAULT_AE_MAX_EV = float(os.getenv("EDGE_CAMERA_AE_MAX_EV", "1.8"))
+DEFAULT_AE_MAX_CLIP_RATIO = float(os.getenv("EDGE_CAMERA_AE_MAX_CLIP_RATIO", "0.12"))
+DEFAULT_AE_MAX_STEP = float(os.getenv("EDGE_CAMERA_AE_MAX_STEP", "0.15"))
+DEFAULT_AE_EMA_ALPHA = float(os.getenv("EDGE_CAMERA_AE_EMA_ALPHA", "0.35"))
+DEFAULT_AE_FACE_ROI_TTL = float(os.getenv("EDGE_CAMERA_AE_FACE_ROI_TTL", "1.5"))
 
 try:
     import cv2
@@ -113,12 +117,13 @@ def detect_v4l2_devices() -> list[str]:
 
 
 class AdaptiveExposureController:
-    """Closed-loop ExposureValue (EV) trimmer that prevents overexposure and underexposure.
+    """Face-aware, EMA-smoothed closed-loop ExposureValue (EV) trimmer.
 
-    Works alongside libcamera's hardware AEC (`AeEnable=True`). Periodically samples a
-    center-weighted downsampled luminance grid from captured frames and smoothly nudges
-    `ExposureValue` down when frames are too bright or highlights are clipped, and up
-    when frames are too dark.
+    Works alongside libcamera's hardware AEC (`AeEnable=True`). When a fresh face
+    bounding box is provided via `set_face_roi()`, meters luminance and highlight
+    clipping directly on the face region so bright windows/lamps in the background
+    do not crush the face into a dark silhouette. Uses EMA smoothing, wider deadband,
+    damped steps, and ISP settling intervals to prevent brightness oscillation.
     """
 
     def __init__(
@@ -128,10 +133,12 @@ class AdaptiveExposureController:
         tolerance: float = DEFAULT_AE_TOLERANCE,
         min_ev: float = DEFAULT_AE_MIN_EV,
         max_ev: float = DEFAULT_AE_MAX_EV,
-        max_step: float = 0.25,
+        max_step: float = DEFAULT_AE_MAX_STEP,
         min_delta: float = 0.05,
         interval_seconds: float = DEFAULT_AE_INTERVAL_SECONDS,
         max_clip_ratio: float = DEFAULT_AE_MAX_CLIP_RATIO,
+        ema_alpha: float = DEFAULT_AE_EMA_ALPHA,
+        face_roi_ttl: float = DEFAULT_AE_FACE_ROI_TTL,
     ) -> None:
         self.target_luma = float(target_luma)
         self.tolerance = float(tolerance)
@@ -141,41 +148,110 @@ class AdaptiveExposureController:
         self.min_delta = float(min_delta)
         self.interval_seconds = max(0.0, float(interval_seconds))
         self.max_clip_ratio = float(max_clip_ratio)
+        self.ema_alpha = max(0.05, min(1.0, float(ema_alpha)))
+        self.face_roi_ttl = max(0.1, float(face_roi_ttl))
         self.current_ev = max(self.min_ev, min(self.max_ev, float(initial_ev)))
         self._last_adjust_ts = 0.0
+        self._ema_luma: Optional[float] = None
+        self._using_face_roi = False
+        self._roi_lock = threading.Lock()
+        self._face_roi: Optional[Tuple[int, int, int, int]] = None
+        self._face_roi_ts = 0.0
+
+    def set_face_roi(
+        self,
+        bbox: Optional[list[int] | tuple[int, int, int, int]],
+        now: Optional[float] = None,
+    ) -> None:
+        """Update the active face ROI `[x1, y1, x2, y2]` in frame coordinates."""
+        ts = time.monotonic() if now is None else float(now)
+        with self._roi_lock:
+            if bbox is None or len(bbox) < 4:
+                self._face_roi = None
+                self._face_roi_ts = 0.0
+                return
+            try:
+                x1, y1, x2, y2 = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
+            except (TypeError, ValueError):
+                return
+            if x2 > x1 and y2 > y1:
+                self._face_roi = (x1, y1, x2, y2)
+                self._face_roi_ts = ts
+
+    def _active_face_roi(self, now: float) -> Optional[Tuple[int, int, int, int]]:
+        with self._roi_lock:
+            if self._face_roi is None:
+                return None
+            if (now - self._face_roi_ts) > self.face_roi_ttl:
+                self._face_roi = None
+                return None
+            return self._face_roi
 
     @staticmethod
-    def measure_frame_luma(frame: Any) -> Tuple[float, float]:
-        """Return (center_weighted_mean_luma, highlight_clip_ratio) in [0..255] and [0..1]."""
+    def _to_luma(arr: Any) -> Any:
+        import numpy as np
+
+        if arr.ndim == 3 and arr.shape[2] >= 3:
+            # BGR luminance approximation (Rec. 601)
+            return (
+                0.114 * arr[:, :, 0].astype(np.float32)
+                + 0.587 * arr[:, :, 1].astype(np.float32)
+                + 0.299 * arr[:, :, 2].astype(np.float32)
+            )
+        return arr.astype(np.float32)
+
+    @classmethod
+    def measure_frame_luma(
+        cls,
+        frame: Any,
+        face_roi: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Tuple[float, float]:
+        """Return (metered_luma, highlight_clip_ratio) in [0..255] and [0..1].
+
+        When a valid `face_roi` is provided, meters primarily on the face region
+        (using a median/mean blend to resist specular glints) and measures highlight
+        clipping strictly on the face ROI so bright backgrounds don't darken faces.
+        """
         import numpy as np
 
         arr = np.asarray(frame)
         if arr.ndim < 2 or arr.size == 0:
             return 128.0, 0.0
 
-        # Fast strided downsampling (~80x45 on 1280x720) to keep Pi CPU usage < 0.1ms
         h, w = arr.shape[:2]
+        # Fast strided downsampling (~64x48) for center/scene context
         step_y = max(1, h // 48)
         step_x = max(1, w // 64)
         sample = arr[::step_y, ::step_x]
-
-        if sample.ndim == 3 and sample.shape[2] >= 3:
-            # BGR luminance approximation (Rec. 601)
-            luma = (
-                0.114 * sample[:, :, 0].astype(np.float32)
-                + 0.587 * sample[:, :, 1].astype(np.float32)
-                + 0.299 * sample[:, :, 2].astype(np.float32)
-            )
-        else:
-            luma = sample.astype(np.float32)
+        luma = cls._to_luma(sample)
 
         sh, sw = luma.shape[:2]
         y0, y1 = sh // 5, max(sh // 5 + 1, (4 * sh) // 5)
         x0, x1 = sw // 5, max(sw // 5 + 1, (4 * sw) // 5)
         center_luma = luma[y0:y1, x0:x1]
+        center_mean = float(center_luma.mean())
 
-        # Weight the center 60% (where the user's face / QR code appears) 70% vs full frame 30%
-        mean_luma = 0.7 * float(center_luma.mean()) + 0.3 * float(luma.mean())
+        if face_roi is not None:
+            fx1 = max(0, min(w - 1, int(face_roi[0])))
+            fy1 = max(0, min(h - 1, int(face_roi[1])))
+            fx2 = max(fx1 + 1, min(w, int(face_roi[2])))
+            fy2 = max(fy1 + 1, min(h, int(face_roi[3])))
+            if (fx2 - fx1) >= 20 and (fy2 - fy1) >= 20:
+                # Inset slightly (10%) to focus on skin/facial features rather than hair/background corners
+                pad_x = int((fx2 - fx1) * 0.10)
+                pad_y = int((fy2 - fy1) * 0.10)
+                crop = arr[fy1 + pad_y : max(fy1 + pad_y + 1, fy2 - pad_y), fx1 + pad_x : max(fx1 + pad_x + 1, fx2 - pad_x)]
+                if crop.size > 0:
+                    fstep_y = max(1, crop.shape[0] // 32)
+                    fstep_x = max(1, crop.shape[1] // 32)
+                    face_luma = cls._to_luma(crop[::fstep_y, ::fstep_x])
+                    face_metric = 0.6 * float(np.median(face_luma)) + 0.4 * float(face_luma.mean())
+                    metered_luma = 0.85 * face_metric + 0.15 * center_mean
+                    face_clip_ratio = float((face_luma >= 245.0).mean())
+                    return metered_luma, face_clip_ratio
+
+        # Fallback when no face is detected: center-weighted scene metering
+        mean_luma = 0.7 * center_mean + 0.3 * float(luma.mean())
         clip_ratio = float((luma >= 245.0).mean())
         return mean_luma, clip_ratio
 
@@ -184,23 +260,35 @@ class AdaptiveExposureController:
         ts = time.monotonic() if now is None else float(now)
         if self._last_adjust_ts > 0.0 and (ts - self._last_adjust_ts) < self.interval_seconds:
             return None
-        self._last_adjust_ts = ts
 
-        mean_luma, clip_ratio = self.measure_frame_luma(frame)
+        face_roi = self._active_face_roi(ts)
+        has_face = face_roi is not None
+        if has_face != self._using_face_roi:
+            # Reset EMA when switching between face metering and idle scene metering
+            self._ema_luma = None
+            self._using_face_roi = has_face
+
+        raw_luma, clip_ratio = self.measure_frame_luma(frame, face_roi=face_roi)
+        if self._ema_luma is None:
+            self._ema_luma = raw_luma
+        else:
+            self._ema_luma = self.ema_alpha * raw_luma + (1.0 - self.ema_alpha) * self._ema_luma
+        metered_luma = self._ema_luma
+
         delta = 0.0
 
-        # Priority 1: Highlight clipping protection (prevents washed-out bright faces / screens)
+        # Priority 1: Highlight clipping protection (on face ROI when face is present, else scene)
         if clip_ratio > self.max_clip_ratio:
             excess_clip = clip_ratio - self.max_clip_ratio
-            clip_step = min(self.max_step, max(0.08, excess_clip * 1.5))
+            clip_step = min(self.max_step, max(0.06, excess_clip * 1.0))
             delta = -clip_step
-        # Priority 2: Mean luminance outside deadband
-        elif mean_luma > (self.target_luma + self.tolerance):
-            error = mean_luma - self.target_luma
-            delta = -min(self.max_step, max(0.06, (error / 128.0) * 0.5))
-        elif mean_luma < (self.target_luma - self.tolerance) and clip_ratio < (self.max_clip_ratio * 0.5):
-            error = self.target_luma - mean_luma
-            delta = min(self.max_step, max(0.06, (error / 128.0) * 0.45))
+        # Priority 2: Metered luminance outside deadband
+        elif metered_luma > (self.target_luma + self.tolerance):
+            error = metered_luma - self.target_luma
+            delta = -min(self.max_step, max(0.05, (error / 128.0) * 0.32))
+        elif metered_luma < (self.target_luma - self.tolerance) and clip_ratio < (self.max_clip_ratio * 0.6):
+            error = self.target_luma - metered_luma
+            delta = min(self.max_step, max(0.05, (error / 128.0) * 0.32))
 
         if abs(delta) < self.min_delta:
             return None
@@ -209,6 +297,7 @@ class AdaptiveExposureController:
         if abs(next_ev - self.current_ev) < self.min_delta:
             return None
 
+        self._last_adjust_ts = ts
         self.current_ev = next_ev
         return next_ev
 
@@ -319,6 +408,11 @@ class Picamera2Capture:
 
     def isOpened(self) -> bool:  # noqa: N802 - OpenCV API compliance
         return self._opened and self._picam2 is not None
+
+    def set_face_roi(self, bbox: Optional[list[int] | tuple[int, int, int, int]]) -> None:
+        """Forward the latest detected face bounding box to adaptive auto-exposure."""
+        if self._adaptive_ae is not None:
+            self._adaptive_ae.set_face_roi(bbox)
 
     def read(self) -> Tuple[bool, Optional[Any]]:
         if not self.isOpened():

@@ -63,6 +63,8 @@ class KioskTimingConfig(BaseModel):
     owner_absent_lock_seconds: int = Field(default=3)
     owner_absent_terminate_seconds: int = Field(default=10)
     access_result_hold_seconds: int = Field(default=4)
+    recent_auth_reuse_seconds: int = Field(default=15)
+    recent_auth_absence_clear_seconds: float = Field(default=3.0)
 
 
 class KioskDeviceStatus(BaseModel):
@@ -102,6 +104,7 @@ class ChatSessionView(BaseModel):
 class AccessAttemptView(BaseModel):
     attempt_id: str
     detected_user_id: Optional[int] = None
+    identity: Optional[str] = None
     door_id: str
     access_decision: AccessDecision
     reason: Optional[str] = None
@@ -140,6 +143,12 @@ class ChatVerifyResponse(BaseModel):
     session: ChatSessionView
     bboxes: list[list[int]] = Field(default_factory=list)
     reopened: bool = False
+
+
+class ChatStartResponse(BaseModel):
+    reused: bool = False
+    session: Optional[ChatSessionView] = None
+    bboxes: list[list[int]] = Field(default_factory=list)
 
 
 class ChatPresenceResponse(BaseModel):
@@ -226,6 +235,19 @@ class _StoredChatSession:
     owner_absent_since: dt.datetime | None = None
 
 
+@dataclass
+class _RecentAccessAuth:
+    user_id: int
+    identity: Optional[str]
+    owner_embedding: np.ndarray | None
+    owner_track_id: Optional[str]
+    pad_score: float
+    pad_model_version: str
+    authenticated_at: dt.datetime
+    last_seen_at: dt.datetime
+    bboxes: list[list[int]] = field(default_factory=list)
+
+
 class KioskStateStore:
     """Thread-safe in-memory kiosk state.
 
@@ -246,6 +268,7 @@ class KioskStateStore:
         self._access_attempt: AccessAttemptView | None = None
         self._chat_session: _StoredChatSession | None = None
         self._recoverable_chat_session: _StoredChatSession | None = None
+        self._recent_auth: _RecentAccessAuth | None = None
         self._clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
 
     def _now(self) -> dt.datetime:
@@ -280,8 +303,13 @@ class KioskStateStore:
             )
             return self._access_attempt
 
-    def complete_access_attempt(self, result: dict[str, Any]) -> AccessAttemptView:
-        now = self._now().isoformat()
+    def complete_access_attempt(
+        self,
+        result: dict[str, Any],
+        owner_embedding: np.ndarray | None = None,
+    ) -> AccessAttemptView:
+        now_dt = self._now()
+        now = now_dt.isoformat()
         with self._lock:
             attempt = self._access_attempt or AccessAttemptView(
                 attempt_id=str(uuid.uuid4()),
@@ -294,6 +322,7 @@ class KioskStateStore:
             authentication_result = str(result.get("authentication_result") or "")
             is_retry = authentication_result in _RETRY_AUTHENTICATION_RESULTS
             attempt.detected_user_id = detected_user_id
+            attempt.identity = str(result.get("identity")) if granted and result.get("identity") is not None else None
             if granted:
                 attempt.access_decision = "GRANTED"
                 if not result.get("cached"):
@@ -315,6 +344,45 @@ class KioskStateStore:
             attempt.completed_at = None if is_retry else now
             self._access_attempt = attempt
 
+            if granted and detected_user_id is not None:
+                same_recent = (
+                    self._recent_auth is not None
+                    and self._recent_auth.user_id == detected_user_id
+                )
+                emb = _copy_embedding(owner_embedding)
+                if emb is None and same_recent:
+                    emb = _copy_embedding(self._recent_auth.owner_embedding)
+                pad_score_val = _optional_float(result.get("pad_score"))
+                if pad_score_val is None:
+                    pad_score_val = self._recent_auth.pad_score if same_recent else 0.0
+                pad_model_ver = str(
+                    result.get("pad_model_version")
+                    or (self._recent_auth.pad_model_version if same_recent else "minifasnet-v2")
+                )
+                track_id_raw = result.get("track_id")
+                track_id_str = (
+                    str(track_id_raw)
+                    if track_id_raw is not None
+                    else (self._recent_auth.owner_track_id if same_recent else None)
+                )
+                self._recent_auth = _RecentAccessAuth(
+                    user_id=detected_user_id,
+                    identity=attempt.identity or (self._recent_auth.identity if same_recent else None),
+                    owner_embedding=emb,
+                    owner_track_id=track_id_str,
+                    pad_score=float(pad_score_val),
+                    pad_model_version=pad_model_ver,
+                    authenticated_at=self._recent_auth.authenticated_at if same_recent else now_dt,
+                    last_seen_at=now_dt,
+                    bboxes=list(attempt.bboxes),
+                )
+            elif attempt.access_decision == "DENIED":
+                self._recent_auth = None
+            elif attempt.face_count == 0 and self._recent_auth is not None:
+                absent_sec = (now_dt - self._recent_auth.last_seen_at).total_seconds()
+                if absent_sec >= self.timings.recent_auth_absence_clear_seconds:
+                    self._recent_auth = None
+
             if self._chat_session is not None and granted:
                 chat_user_id = self._chat_session.view.authenticated_user_id
                 if detected_user_id == chat_user_id:
@@ -325,6 +393,28 @@ class KioskStateStore:
                     self._chat_session.view.locked = False
 
             return attempt
+
+    def get_fresh_recent_auth(self) -> _RecentAccessAuth | None:
+        """Return a copy of the most recent access GRANT if still within the reuse window."""
+        now_dt = self._now()
+        with self._lock:
+            recent = self._recent_auth
+            if recent is None:
+                return None
+            if (now_dt - recent.last_seen_at).total_seconds() > self.timings.recent_auth_reuse_seconds:
+                self._recent_auth = None
+                return None
+            return _RecentAccessAuth(
+                user_id=recent.user_id,
+                identity=recent.identity,
+                owner_embedding=_copy_embedding(recent.owner_embedding),
+                owner_track_id=recent.owner_track_id,
+                pad_score=recent.pad_score,
+                pad_model_version=recent.pad_model_version,
+                authenticated_at=recent.authenticated_at,
+                last_seen_at=recent.last_seen_at,
+                bboxes=list(recent.bboxes),
+            )
 
     def start_chat_session(
         self,
@@ -661,11 +751,17 @@ def create_kiosk_router(
     @router.post("/access/frame", response_model=AccessRequestResponse)
     async def verify_access_frame(file: UploadFile = File(...)) -> AccessRequestResponse:
         frame = await _decode_upload(file)
+        pipeline = access_pipeline()
         try:
-            result = access_pipeline().process_frame(frame)
+            result = pipeline.process_frame(frame)
         except Exception as exc:
             logger.exception("Kiosk access verification failed")
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        owner_embedding = None
+        if result.get("access_granted"):
+            getter = getattr(pipeline, "get_last_granted_embedding", None)
+            if callable(getter):
+                owner_embedding = getter(result.get("track_id"))
         presence_payload = result.get("presence")
         presence_view = None
         if presence_payload:
@@ -678,7 +774,10 @@ def create_kiosk_router(
                 attention_valid=bool(presence_payload.get("attention_valid", False)),
                 intent_detected=bool(presence_payload.get("intent_detected", False)),
             )
-        return AccessRequestResponse(attempt=store.complete_access_attempt(result), presence=presence_view)
+        return AccessRequestResponse(
+            attempt=store.complete_access_attempt(result, owner_embedding=owner_embedding),
+            presence=presence_view,
+        )
 
     @router.post("/door/unlock", response_model=DoorStatusResponse)
     def unlock_door(body: Optional[DoorUnlockRequest] = None) -> DoorStatusResponse:
@@ -691,6 +790,43 @@ def create_kiosk_router(
     def get_door_status() -> DoorStatusResponse:
         door = get_door_controller()
         return DoorStatusResponse(**door.get_state())
+
+    @router.post("/chat/start", response_model=ChatStartResponse)
+    async def start_chat_from_access() -> ChatStartResponse:
+        active = store.current_chat_session()
+        if active is not None and not active.locked:
+            return ChatStartResponse(reused=True, session=active)
+
+        recent = store.get_fresh_recent_auth()
+        if recent is None or recent.owner_embedding is None:
+            return ChatStartResponse(reused=False, session=None)
+
+        pipeline = access_pipeline()
+        token = await asyncio.to_thread(
+            _try_issue_registered_token,
+            pipeline,
+            recent.owner_embedding,
+            runtime_config(),
+            pad_score=recent.pad_score,
+            pad_model_version=recent.pad_model_version,
+        )
+        try:
+            pipeline.notify_chat_started()
+        except Exception:
+            pass
+        session = store.start_chat_session(
+            token=token,
+            full_name=(token.full_name if token else recent.identity),
+            given_name=(token.given_name if token else None),
+            owner_embedding=recent.owner_embedding,
+            owner_face_track_id=recent.owner_track_id,
+        )
+        logger.info(
+            "Chatbot session started immediately from recent access GRANT (user_id=%s, token_issued=%s)",
+            recent.user_id,
+            token is not None,
+        )
+        return ChatStartResponse(reused=True, session=session, bboxes=recent.bboxes)
 
     @router.post("/chat/verify/frame", response_model=ChatVerifyResponse)
     async def verify_chat_owner(file: UploadFile = File(...)) -> ChatVerifyResponse:

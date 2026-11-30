@@ -36,7 +36,9 @@ Item {
 
             Text {
                 width: parent.width
-                text: "Owner presence state: " + root.presenceState
+                text: root.presenceState === "DIFFERENT_PERSON_PRESENT"
+                      ? "Another person was detected. The session owner must return to resume."
+                      : "Step back in front of the camera to resume your session."
                 color: "#64748b"
                 font.pixelSize: 16
                 wrapMode: Text.WordWrap

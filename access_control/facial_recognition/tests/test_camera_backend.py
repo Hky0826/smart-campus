@@ -343,6 +343,42 @@ class TestCameraBackend(unittest.TestCase):
                     self.assertEqual(cap, mock_cap)
                     mock_cap.set.assert_any_call(cv2.CAP_PROP_AUTO_EXPOSURE, 3)
 
+    def test_adaptive_exposure_face_roi_brightens_backlit_face(self):
+        ae = AdaptiveExposureController(initial_ev=0.0, interval_seconds=0.0)
+        # Bright backlit window (255) across entire background, dark face (40) in center ROI
+        frame = np.full((240, 320, 3), 255, dtype=np.uint8)
+        frame[80:160, 120:200, :] = 40
+        ae.set_face_roi([120, 80, 200, 160], now=1.0)
+
+        next_ev = ae.compute_next_ev(frame, now=1.0)
+        self.assertIsNotNone(next_ev)
+        self.assertGreater(next_ev, 0.0)
+
+    def test_adaptive_exposure_face_roi_darkens_overexposed_face(self):
+        ae = AdaptiveExposureController(initial_ev=0.0, interval_seconds=0.0)
+        # Dark background (30), overexposed face (252) in center ROI
+        frame = np.full((240, 320, 3), 30, dtype=np.uint8)
+        frame[80:160, 120:200, :] = 252
+        ae.set_face_roi([120, 80, 200, 160], now=1.0)
+
+        next_ev = ae.compute_next_ev(frame, now=1.0)
+        self.assertIsNotNone(next_ev)
+        self.assertLess(next_ev, 0.0)
+
+    def test_adaptive_exposure_damped_step_and_ema_smoothing(self):
+        ae = AdaptiveExposureController(initial_ev=0.0, interval_seconds=0.75, max_step=0.15, ema_alpha=0.35)
+        dark_frame = np.full((120, 160, 3), 20, dtype=np.uint8)
+        ev1 = ae.compute_next_ev(dark_frame, now=1.0)
+        self.assertIsNotNone(ev1)
+        self.assertLessEqual(abs(ev1), 0.15)
+        # Within settling interval -> no adjustment
+        self.assertIsNone(ae.compute_next_ev(dark_frame, now=1.4))
+        # After settling interval -> smooth incremental step
+        ev2 = ae.compute_next_ev(dark_frame, now=1.8)
+        self.assertIsNotNone(ev2)
+        self.assertGreater(ev2, ev1)
+        self.assertLessEqual(abs(ev2 - ev1), 0.151)
+
 
 if __name__ == "__main__":
     unittest.main()

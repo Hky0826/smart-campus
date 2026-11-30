@@ -211,7 +211,9 @@ class AccessController(QObject):
         self._last_presence_check_ms = _now_ms()
         self._last_owner_seen_ms = _now_ms()
         if not self._session and not self._chat_verification_active:
-            self.startChatVerification()
+            self._chat_error = ""
+            self._chat_verify_started_ms = _now_ms()
+            self._run_worker("chat-start", self._api.start_chat_from_access)
 
     @Slot()
     def startChatVerification(self) -> None:
@@ -381,12 +383,32 @@ class AccessController(QObject):
                 self._apply_state(payload)
             elif name in {"access-frame"}:
                 self._merge_access_attempt(payload.get("attempt"))
-                self._face_boxes = _boxes_from_attempt(payload.get("attempt"))
+                self._set_face_boxes(_boxes_from_attempt(payload.get("attempt")))
                 self._handle_access_presence_payload(payload.get("presence"))
+            elif name == "chat-start":
+                reused = bool(payload.get("reused"))
+                session = payload.get("session")
+                if reused and session and self._chat_expanded:
+                    self._merge_chat_session(session)
+                    self._set_face_boxes(_coerce_boxes(payload.get("bboxes")))
+                    self._set_chat_verification_active(False)
+                    self._chat_verify_started_ms = 0
+                    self._last_owner_seen_ms = _now_ms()
+                    self._chat_error = ""
+                    self._last_presence_check_ms = _now_ms()
+                    session_id = session.get("session_id")
+                    if session_id is not None and session_id != self._greeting_session_id:
+                        self._greeting_session_id = session_id
+                        user_name = session.get("given_name") or session.get("display_name") or session.get("full_name")
+                        self._chatbot.triggerLiveGreeting(user_name)
+                    self.messagesChanged.emit()
+                    self.committedMessagesChanged.emit()
+                elif self._chat_expanded and not self._session:
+                    self.startChatVerification()
             elif name == "chat-verify-frame":
                 session = payload.get("session")
                 self._merge_chat_session(session)
-                self._face_boxes = _coerce_boxes(payload.get("bboxes"))
+                self._set_face_boxes(_coerce_boxes(payload.get("bboxes")))
                 self._set_chat_verification_active(False)
                 self._chat_verify_started_ms = 0
                 self._last_owner_seen_ms = self._now_ms
@@ -464,6 +486,10 @@ class AccessController(QObject):
         retry_chat_verification = False
         if name == "state":
             self._offline = True
+        elif name == "chat-start":
+            if self._chat_expanded and not self._session:
+                self.startChatVerification()
+                return
         elif name == "chat-verify-frame":
             if _status_code in (400, 401) and self._chat_expanded:
                 self._chat_error = message if _status_code == 400 else ""
@@ -528,7 +554,7 @@ class AccessController(QObject):
                 self.openChat()
 
     def _handle_presence_payload(self, payload: dict[str, Any]) -> bool:
-        self._face_boxes = _coerce_boxes(payload.get("bboxes"))
+        self._set_face_boxes(_coerce_boxes(payload.get("bboxes")))
         if payload.get("owner_present"):
             self._last_owner_seen_ms = _now_ms()
         if payload.get("ended"):
@@ -631,6 +657,16 @@ class AccessController(QObject):
     def _schedule_frame(self, delay_ms: int) -> None:
         QTimer.singleShot(max(0, delay_ms), self._process_frame)
 
+    def _set_face_boxes(self, boxes: list[list[int]]) -> None:
+        self._face_boxes = boxes
+        set_roi = getattr(self._camera, "set_face_roi", None)
+        if callable(set_roi):
+            primary = max(boxes, key=lambda b: max(0, b[2] - b[0]) * max(0, b[3] - b[1])) if boxes else None
+            try:
+                set_roi(primary)
+            except Exception:
+                pass
+
     def _set_chat_expanded(self, value: bool) -> None:
         if self._chat_expanded == value:
             return
@@ -658,6 +694,7 @@ class AccessController(QObject):
             return
         self._mode = mode
         self.modeChanged.emit()
+        self.uiChanged.emit()
 
     @Slot()
     def _play_access_feedback(self) -> None:
@@ -672,15 +709,22 @@ class AccessController(QObject):
         if self._chat_verification_active:
             return "chat-verifying"
 
+        session = self._session
+        if self._chat_expanded:
+            if session and session.get("locked"):
+                return "chat-locked"
+            if session:
+                return "chat-active"
+
         attempt = self._attempt
         if attempt and not attempt.get("completed_at"):
-            return "access-verifying"
+            if int(attempt.get("face_count") or 0) > 0:
+                return "access-verifying"
         if attempt and int(attempt.get("face_count") or 0) > 0 and self._is_recent_attempt(attempt):
             if attempt.get("access_decision") == "GRANTED":
                 return "access-granted"
             return "access-denied"
 
-        session = self._session
         if session and session.get("locked"):
             return "chat-locked"
         if session:
@@ -803,30 +847,31 @@ class AccessController(QObject):
 
     def _get_access_title(self) -> str:
         if self._mode == "access-granted":
-            return "Access granted"
+            name = _format_identity_name((self._attempt or {}).get("identity"))
+            return f"Welcome, {name}" if name else "Access Granted"
         if self._mode == "access-denied":
-            return "Access denied"
+            return "Access Denied"
         if self._mode == "access-verifying":
-            return "Verifying access"
+            return "Verifying…"
         if self._mode == "chat-verifying":
             return "Verify chatbot owner"
-        return "Face the camera"
+        return "Look at the camera"
 
     def _get_access_subtitle(self) -> str:
         attempt = self._attempt or {}
         if self._mode == "access-granted":
-            return "Door access has priority over chatbot interaction."
+            return "Door unlocked • Tap chat or stay to ask a question"
         if self._mode == "chat-verifying":
-            return "Keep your face inside the guide to start a private chatbot session."
+            return "Keep your face centered to start a private chatbot session."
         if self._mode == "access-verifying":
-            return "Checking identity and RBAC permissions."
+            return _friendly_access_reason(attempt.get("reason")) or "Hold still — verifying identity…"
         if self._mode == "chat-active":
             return f"Chat session: {self._get_session_name()}"
         if self._dwell_progress > 0.0:
-            return "Ready when you are…"
+            return "Stay looking at the camera to open assistant…"
         if self._mode == "access-denied":
-            return str(attempt.get("reason") or "Access was denied.")
-        return "Stand centered for access verification."
+            return _friendly_access_reason(attempt.get("reason")) or "Access was denied."
+        return "Position your face in frame to unlock"
 
     def _get_camera_error(self) -> str:
         return self._camera_error or self._camera.error
@@ -867,8 +912,8 @@ class AccessController(QObject):
     roleLabel = Property(str, _get_role_label, notify=stateChanged)
     confidenceText = Property(str, _get_confidence_text, notify=stateChanged)
     presenceState = Property(str, _get_presence_state, notify=stateChanged)
-    accessTitle = Property(str, _get_access_title, notify=modeChanged)
-    accessSubtitle = Property(str, _get_access_subtitle, notify=modeChanged)
+    accessTitle = Property(str, _get_access_title, notify=uiChanged)
+    accessSubtitle = Property(str, _get_access_subtitle, notify=uiChanged)
     cameraError = Property(str, _get_camera_error, notify=uiChanged)
     chatError = Property(str, _get_chat_error, notify=uiChanged)
     deviceId = Property(str, _get_device_id, notify=statusChanged)
@@ -916,3 +961,53 @@ def _boxes_from_attempt(attempt: dict[str, Any] | None) -> list[list[int]]:
     if boxes:
         return boxes
     return _coerce_boxes([attempt.get("bbox")])
+
+
+_FRIENDLY_REASON_MAP: list[tuple[str, str]] = [
+    ("face_too_small", "Move a little closer to the camera"),
+    ("face_occupancy_too_low", "Move a little closer to the camera"),
+    ("face_occupancy_too_high", "Step back slightly from the camera"),
+    ("face_too_dark", "Lighting too dark — face the light"),
+    ("face_overexposed", "Too bright — step slightly out of glare"),
+    ("face_too_blurry", "Hold still for a moment"),
+    ("face_yaw_too_large", "Look straight at the camera"),
+    ("face_pitch_too_large", "Look straight at the camera"),
+    ("face_roll_too_large", "Keep your head level"),
+    ("face_boundary_truncated", "Center your face in the frame"),
+    ("face_low_contrast", "Adjust angle for clearer lighting"),
+    ("invalid_inter_eye_distance", "Move a little closer and face forward"),
+    ("invalid_landmarks", "Look straight at the camera"),
+    ("overall_quality_too_low", "Hold still and face the camera"),
+    ("collecting liveness", "Hold still — checking liveness…"),
+    ("collecting valid face", "Hold still — verifying identity…"),
+    ("verifying face identity", "Hold still — verifying identity…"),
+    ("not stable yet", "Hold still — locking onto face…"),
+    ("not consistent across frames", "Hold still — verifying identity…"),
+    ("spoofing/liveness", "Liveness check failed"),
+    ("liveness check inconclusive", "Hold still — checking liveness…"),
+    ("access policy denied", "No permission for this door"),
+    ("unknown face", "Face not recognized"),
+    ("user is inactive", "Account is inactive"),
+    ("no face detected", "Position your face in frame to unlock"),
+]
+
+
+def _friendly_access_reason(reason: Any) -> str:
+    raw = str(reason or "").strip()
+    if not raw:
+        return ""
+    lowered = raw.lower()
+    for needle, friendly in _FRIENDLY_REASON_MAP:
+        if needle in lowered:
+            return friendly
+    return raw
+
+
+def _format_identity_name(identity: Any) -> str:
+    raw = str(identity or "").strip()
+    if not raw or raw.isdigit():
+        return ""
+    if "@" in raw:
+        local = raw.split("@", 1)[0].replace(".", " ").replace("_", " ").replace("-", " ").strip()
+        return " ".join(part.capitalize() for part in local.split())
+    return raw

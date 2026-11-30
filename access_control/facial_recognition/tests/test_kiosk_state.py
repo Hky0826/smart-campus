@@ -227,6 +227,152 @@ class KioskStateTests(unittest.TestCase):
         self.assertEqual(data["roles"], ["VISITOR"])
         self.assertEqual(data["device_id"], "ENTRY-A8F3D155")
 
+    def test_recent_access_auth_caching_and_invalidation(self):
+        now = dt.datetime(2026, 9, 8, 12, 0, 0, tzinfo=dt.timezone.utc)
+        store = KioskStateStore(
+            RuntimeConfig(sync_device_id="door-1", sync_device_name="Door 1"),
+            timings=KioskTimingConfig(recent_auth_reuse_seconds=15, recent_auth_absence_clear_seconds=3.0),
+            clock=lambda: now,
+        )
+        emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+        # Grant caches recent auth
+        attempt = store.complete_access_attempt(
+            {
+                "access_granted": True,
+                "user_id": 42,
+                "identity": "Ali Rahman",
+                "similarity": 0.88,
+                "face_count": 1,
+                "track_id": 7,
+                "pad_score": 0.92,
+                "pad_model_version": "minifasnet-v2",
+                "bboxes": [[10, 20, 110, 140]],
+            },
+            owner_embedding=emb,
+        )
+        self.assertEqual(attempt.identity, "Ali Rahman")
+        recent = store.get_fresh_recent_auth()
+        self.assertIsNotNone(recent)
+        self.assertEqual(recent.user_id, 42)
+        self.assertEqual(recent.identity, "Ali Rahman")
+        self.assertEqual(recent.owner_track_id, "7")
+        self.assertAlmostEqual(recent.pad_score, 0.92)
+
+        # Brief 1s absence does not immediately clear recent auth
+        now += dt.timedelta(seconds=1.0)
+        store.complete_access_attempt(
+            {"access_granted": False, "authentication_result": AuthenticationResult.RETRY_NO_FACE.value, "face_count": 0}
+        )
+        self.assertIsNotNone(store.get_fresh_recent_auth())
+
+        # Absence >= 3s clears recent auth
+        now += dt.timedelta(seconds=2.5)
+        store.complete_access_attempt(
+            {"access_granted": False, "authentication_result": AuthenticationResult.RETRY_NO_FACE.value, "face_count": 0}
+        )
+        self.assertIsNone(store.get_fresh_recent_auth())
+
+        # Re-grant then DENY immediately clears recent auth
+        store.complete_access_attempt(
+            {"access_granted": True, "user_id": 42, "identity": "Ali Rahman", "face_count": 1, "pad_score": 0.9},
+            owner_embedding=emb,
+        )
+        self.assertIsNotNone(store.get_fresh_recent_auth())
+        store.complete_access_attempt(
+            {"access_granted": False, "authentication_result": AuthenticationResult.DENY_NO_MATCH.value, "face_count": 1}
+        )
+        self.assertIsNone(store.get_fresh_recent_auth())
+
+    def test_chat_start_endpoint_reuses_recent_grant(self):
+        import cv2
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from access_control.facial_recognition.src.api.kiosk import create_kiosk_router
+
+        emb = np.array([1.0, 0.0], dtype=np.float32)
+        template = FaceTemplate(user_id="42", identity="Ali Rahman", template_name="front", embedding=emb)
+        token = EdgeAuthToken(
+            access_token="jwt-reused",
+            session_id=99,
+            user_id=42,
+            full_name="Ali Rahman",
+            given_name="Ali",
+            roles=("STAFF",),
+            expires_at=dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1),
+        )
+
+        class _FakePipeline:
+            def __init__(self):
+                self.repository = SimpleNamespace(load_templates=lambda: [template])
+                self.matcher = TemplateMatcher(0.8)
+                self.config = SimpleNamespace(recognition_threshold=0.8, pad_threshold=0.75)
+                self.chat_started_notified = False
+
+            def process_frame(self, _frame):
+                return {
+                    "access_granted": True,
+                    "authentication_result": AuthenticationResult.GRANT.value,
+                    "user_id": 42,
+                    "identity": "Ali Rahman",
+                    "similarity": 0.95,
+                    "face_count": 1,
+                    "track_id": 5,
+                    "pad_score": 0.91,
+                    "pad_model_version": "minifasnet-v2",
+                    "bboxes": [[50, 50, 150, 180]],
+                }
+
+            def get_last_granted_embedding(self, _track_id=None):
+                return emb.copy()
+
+            def notify_chat_started(self):
+                self.chat_started_notified = True
+
+        pipeline = _FakePipeline()
+        config = RuntimeConfig(
+            sync_cloud_url="https://cloud.example",
+            sync_device_id="door-1",
+            sync_device_secret="secret",
+        )
+        app = FastAPI()
+        app.include_router(
+            create_kiosk_router(
+                runtime_config=lambda: config,
+                access_pipeline=lambda: pipeline,
+                chatbot_client=lambda: None,
+                sync_status=lambda: "ok",
+            )
+        )
+        client = TestClient(app)
+
+        # Before any grant -> reused=False
+        resp_before = client.post("/kiosk/chat/start")
+        self.assertEqual(resp_before.status_code, 200)
+        self.assertFalse(resp_before.json()["reused"])
+        self.assertIsNone(resp_before.json()["session"])
+
+        # Perform access frame -> GRANT
+        ok, buf = cv2.imencode(".jpg", np.zeros((64, 64, 3), dtype=np.uint8))
+        self.assertTrue(ok)
+        resp_access = client.post("/kiosk/access/frame", files={"file": ("f.jpg", buf.tobytes(), "image/jpeg")})
+        self.assertEqual(resp_access.status_code, 200)
+        self.assertEqual(resp_access.json()["attempt"]["access_decision"], "GRANTED")
+
+        # Now POST /kiosk/chat/start immediately reuses the GRANT without re-verifying camera!
+        with patch("access_control.facial_recognition.src.api.kiosk.EdgeAuthTokenClient") as token_client_cls:
+            token_client_cls.return_value.issue_token.return_value = token
+            resp_start = client.post("/kiosk/chat/start")
+
+        self.assertEqual(resp_start.status_code, 200)
+        body = resp_start.json()
+        self.assertTrue(body["reused"])
+        self.assertIsNotNone(body["session"])
+        self.assertEqual(body["session"]["full_name"], "Ali Rahman")
+        self.assertEqual(body["session"]["authenticated_user_id"], 42)
+        self.assertEqual(body["session"]["roles"], ["STAFF"])
+        self.assertTrue(pipeline.chat_started_notified)
+
 
 if __name__ == "__main__":
     unittest.main()

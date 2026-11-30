@@ -26,6 +26,7 @@ ApplicationWindow {
         videoWidth: cameraController.videoWidth
         videoHeight: cameraController.videoHeight
         boxes: accessController.faceBoxes
+        mode: accessController.mode
         preserveAspectFit: cameraController.preserveAspectFit
     }
 
@@ -121,12 +122,12 @@ ApplicationWindow {
 
     Button {
         id: repairButton
-        anchors.top: parent.top
-        anchors.right: exitAppButton.left
-        anchors.topMargin: 12
-        anchors.rightMargin: 8
+        anchors.verticalCenter: exitAppButton.verticalCenter
+        anchors.left: exitAppButton.right
+        anchors.leftMargin: 8
+        height: 36
         z: 120
-        visible: !deviceController.setupRequired
+        visible: !deviceController.setupRequired && !accessController.chatExpanded
         text: "Re-Pair"
         padding: 8
         contentItem: Text {

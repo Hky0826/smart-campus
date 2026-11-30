@@ -116,6 +116,9 @@ class KioskApiClient:
     def verify_access_frame(self, jpeg_bytes: bytes) -> dict[str, Any]:
         return self._post_frame("/kiosk/access/frame", "access-frame.jpg", jpeg_bytes)
 
+    def start_chat_from_access(self) -> dict[str, Any]:
+        return self._request_json("POST", "/kiosk/chat/start")
+
     def verify_chat_owner_frame(self, jpeg_bytes: bytes) -> dict[str, Any]:
         return self._post_frame("/kiosk/chat/verify/frame", "chat-owner-frame.jpg", jpeg_bytes)
 

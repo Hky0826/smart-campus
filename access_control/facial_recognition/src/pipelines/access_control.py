@@ -165,6 +165,7 @@ class AccessControlPipeline:
         self._last_full_recognition_time = 0.0
         self._lock = threading.RLock()
         self._cached_recognition_result: dict | None = None
+        self._last_granted_embedding: tuple[int | None, np.ndarray] | None = None
         self._recognition_interval = 0.25
         self._pad_track_history: dict[int, deque[float]] = {}
 
@@ -623,6 +624,8 @@ class AccessControlPipeline:
 
             image_path = self._save_face_snapshot(frame, face)
             self._log_event(match.user_id, "SUCCESS", match.similarity, image_path=image_path, node_id=getattr(decision, "node_id", getattr(self.config, "node_id", None)), policy_version=getattr(decision, "policy_version", None), decision_reason=getattr(decision, "reason", "explicit_node_permission"))
+            if aggregated_embedding is not None:
+                self._last_granted_embedding = (track.track_id, np.asarray(aggregated_embedding, dtype=np.float32).copy())
             timer.total()
             return cache_and_return({
                 "success": True,
@@ -634,8 +637,8 @@ class AccessControlPipeline:
                 "similarity": match.similarity,
                 "matched_template": match.matched_template,
                 "spoofing_passed": True,
-                "pad_score": float(effective_pad_score) if self.config.pad_required else None,
-                "pad_model_version": str(pad_version) if self.config.pad_required else None,
+                "pad_score": float(effective_pad_score) if self.config.require_liveness else None,
+                "pad_model_version": str(pad_version) if self.config.require_liveness else None,
                 "face_count": face_count,
                 "bbox": bbox,
                 "bboxes": bboxes,
@@ -656,6 +659,16 @@ class AccessControlPipeline:
             return with_presence(denial) if "with_presence" in locals() else denial
         finally:
             self._mark_recognition_finished()
+
+    def get_last_granted_embedding(self, track_id: int | None = None) -> np.ndarray | None:
+        """Return a copy of the aggregated embedding from the most recent GRANT."""
+        with self._lock:
+            if self._last_granted_embedding is None:
+                return None
+            saved_track_id, embedding = self._last_granted_embedding
+            if track_id is not None and saved_track_id is not None and saved_track_id != track_id:
+                return None
+            return embedding.copy()
 
     def describe_faces(self, frame: np.ndarray, include_embeddings: bool = False, include_pad: bool = False) -> dict:
         with self._lock:

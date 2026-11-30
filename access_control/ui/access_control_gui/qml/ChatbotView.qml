@@ -124,10 +124,11 @@ Item {
                 anchors.left: parent.left
                 anchors.margins: 6
                 radius: 4
-                color: "#059669" // Preview: bg-emerald-600
+                color: root.verifying ? "#0284c7" : (root.ownerPresent ? "#059669" : "#d97706")
                 implicitWidth: verPillRow.implicitWidth + 10
                 implicitHeight: 18
                 z: 40
+                Behavior on color { ColorAnimation { duration: 200 } }
 
                 Row {
                     id: verPillRow
