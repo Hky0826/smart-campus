@@ -120,13 +120,12 @@ export function LiveFaceCapture({ endpoints, onSuccess, onCancel, compact = fals
         );
       }
       let stream;
-      const isPortraitViewport = window.innerHeight > window.innerWidth;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
-            facingMode: 'user',
-            width: { ideal: isPortraitViewport ? 480 : 640 },
-            height: { ideal: isPortraitViewport ? 640 : 480 },
+            facingMode: { ideal: 'user' },
+            width: { ideal: 4096 },
+            height: { ideal: 2160 },
           },
           audio: false,
         });
@@ -134,6 +133,23 @@ export function LiveFaceCapture({ endpoints, onSuccess, onCancel, compact = fals
         stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false }).catch(() =>
           navigator.mediaDevices.getUserMedia({ video: true, audio: false })
         );
+      }
+      // Request the sensor's highest supported resolution if exposed by capabilities
+      const videoTrack = stream.getVideoTracks?.()[0];
+      if (videoTrack?.getCapabilities && videoTrack?.applyConstraints) {
+        try {
+          const caps = videoTrack.getCapabilities();
+          const maxW = caps?.width?.max;
+          const maxH = caps?.height?.max;
+          if (maxW && maxH) {
+            await videoTrack.applyConstraints({
+              width: { ideal: maxW },
+              height: { ideal: maxH },
+            });
+          }
+        } catch {
+          // Keep the stream's negotiated resolution if applyConstraints is unsupported
+        }
       }
       streamRef.current = stream;
       if (videoRef.current) {
@@ -170,28 +186,35 @@ export function LiveFaceCapture({ endpoints, onSuccess, onCancel, compact = fals
         resolve({ blob: null, dataUrl: '' });
         return;
       }
-      const w = video.videoWidth || 640;
-      const h = video.videoHeight || 480;
+      const vw = video.videoWidth || 1920;
+      const vh = video.videoHeight || 1080;
+      // Keep live preview at max sensor resolution; cap upload at <= 960px for sharp crops + fast transfer
+      const maxDim = 960;
+      const scale = Math.min(1, maxDim / Math.max(vw, vh));
+      const w = Math.round(vw * scale);
+      const h = Math.round(vh * scale);
       canvas.width = w;
       canvas.height = h;
       const ctx = canvas.getContext('2d');
       // Raw unmirrored frame for backend landmark geometry consistency
       ctx.drawImage(video, 0, 0, w, h);
 
-      // Build a small mirrored thumbnail for natural user preview
+      // Crisp mirrored thumbnail preserving camera aspect ratio
+      const thumbW = 280;
+      const thumbH = Math.max(120, Math.round((h / w) * thumbW));
       const thumbCanvas = document.createElement('canvas');
-      thumbCanvas.width = 160;
-      thumbCanvas.height = 120;
+      thumbCanvas.width = thumbW;
+      thumbCanvas.height = thumbH;
       const tCtx = thumbCanvas.getContext('2d');
-      tCtx.translate(160, 0);
+      tCtx.translate(thumbW, 0);
       tCtx.scale(-1, 1);
-      tCtx.drawImage(video, 0, 0, 160, 120);
-      const dataUrl = thumbCanvas.toDataURL('image/jpeg', 0.75);
+      tCtx.drawImage(video, 0, 0, thumbW, thumbH);
+      const dataUrl = thumbCanvas.toDataURL('image/jpeg', 0.85);
 
       canvas.toBlob(
         (blob) => resolve({ blob, dataUrl }),
         'image/jpeg',
-        0.82
+        0.90
       );
     });
   }, []);

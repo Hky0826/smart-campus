@@ -73,17 +73,13 @@ export function SelfEnrollPortalPage() {
 
   const loadPortalState = useCallback(async () => {
     try {
-      const [cfg, pol] = await Promise.all([
-        cloudApi.get('/api/auth/google/config').catch(() => ({ enabled: false, allowed_domains: [] })),
-        cloudApi.get('/api/self-enroll/consent/policy').catch(() => null),
-      ]);
+      const data = await cloudApi.get('/api/self-enroll/bootstrap');
       setGoogleConfig({
-        enabled: Boolean(cfg?.enabled),
-        allowed_domains: Array.isArray(cfg?.allowed_domains) ? cfg.allowed_domains : [],
+        enabled: Boolean(data?.google?.enabled),
+        allowed_domains: Array.isArray(data?.google?.allowed_domains) ? data.google.allowed_domains : [],
       });
-      setPolicy(pol);
-
-      const me = await cloudApi.get('/api/self-enroll/me');
+      if (data?.policy) setPolicy(data.policy);
+      const me = data?.user || null;
       setUser(me);
       if (me?.consent?.has_consented && !me.face_enrolled) {
         setShowCapture(true);
@@ -157,8 +153,7 @@ export function SelfEnrollPortalPage() {
       toast.success('Consent withdrawn and all stored Face ID data erased.');
       setShowCapture(false);
       setAcks({});
-      const updated = await cloudApi.get('/api/self-enroll/me');
-      setUser(updated);
+      await loadPortalState();
     } catch (err) {
       toast.error(err?.message || 'Failed to withdraw consent.');
     } finally {

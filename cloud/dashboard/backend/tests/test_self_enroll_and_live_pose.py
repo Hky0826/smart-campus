@@ -275,3 +275,25 @@ def test_baseline_calibrated_pose_engine_handles_all_five_directions():
     assert set(res_down["captured_poses"]) == {"front", "left_30", "right_30", "slightly_up", "slightly_down"}
 
     clear_live_session(uid)
+
+
+def test_google_login_uses_devtunnel_callback_when_accessed_via_allowed_tunnel(portal_client, monkeypatch):
+    client, _, _ = portal_client
+    tunnel_origin = "https://4rt0p88q-8000.asse.devtunnels.ms"
+    monkeypatch.setattr(
+        settings,
+        "DASHBOARD_ORIGINS",
+        ("http://localhost:5173", "http://localhost:8000", tunnel_origin),
+    )
+
+    resp = client.get(
+        f"/api/auth/google/login?flow=portal&origin={tunnel_origin}",
+        headers={
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "4rt0p88q-8000.asse.devtunnels.ms",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 302
+    qs = parse_qs(urlparse(resp.headers["location"]).query)
+    assert qs["redirect_uri"] == [f"{tunnel_origin}/api/auth/google/callback"]

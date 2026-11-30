@@ -219,6 +219,38 @@ def google_sso_config():
     }
 
 
+def _resolve_google_redirect_uri(request: Request, return_origin: str) -> str:
+    """Resolve the OAuth callback URI, supporting both local dev and HTTPS tunnels.
+
+    When a request arrives through an allowed non-local origin (such as a VS Code
+    Dev Tunnel or reverse-proxied public domain), use that origin's callback URL so
+    Google redirects back to the same host and preserves the OAuth state cookie.
+    """
+    allowed = {origin.rstrip("/") for origin in settings.DASHBOARD_ORIGINS}
+
+    forwarded_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    forwarded_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    host_header = (request.headers.get("Host") or "").strip()
+
+    candidates: list[str] = []
+    if forwarded_host:
+        proto = forwarded_proto or "https"
+        candidates.append(f"{proto}://{forwarded_host}")
+    if host_header:
+        proto = forwarded_proto or request.url.scheme or "http"
+        candidates.append(f"{proto}://{host_header}")
+    if return_origin:
+        candidates.append(return_origin)
+
+    for candidate in candidates:
+        cleaned = candidate.rstrip("/")
+        parsed = urlparse(cleaned)
+        if cleaned in allowed and parsed.hostname not in {"localhost", "127.0.0.1"}:
+            return f"{cleaned}/api/auth/google/callback"
+
+    return settings.GOOGLE_REDIRECT_URI or str(request.url_for("google_callback"))
+
+
 @router.get("/google/login")
 def google_login(request: Request, origin: str | None = None, flow: str = "admin"):
     if not settings.GOOGLE_SSO_ENABLED:
@@ -229,8 +261,8 @@ def google_login(request: Request, origin: str | None = None, flow: str = "admin
 
     normalized_flow = "portal" if (flow or "").strip().lower() == "portal" else "admin"
     settings.validate_security()
-    redirect_uri = settings.GOOGLE_REDIRECT_URI or str(request.url_for("google_callback"))
     return_origin = _resolve_return_origin(request, origin)
+    redirect_uri = _resolve_google_redirect_uri(request, return_origin)
 
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)

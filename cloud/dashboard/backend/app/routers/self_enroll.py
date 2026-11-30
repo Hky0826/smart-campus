@@ -65,7 +65,14 @@ def _require_consent(db: Session, user: User) -> None:
 
 
 def _serialize_portal_user(db: Session, user: User) -> dict:
-    poses = sorted({emb.template_name for emb in (user.embeddings or []) if emb.template_name})
+    # Query only template_name strings instead of loading raw binary embedding BLOBs
+    emb_rows = (
+        db.query(UserFaceEmbedding.template_name)
+        .filter(UserFaceEmbedding.user_id == user.user_id)
+        .all()
+    )
+    poses = sorted({row[0] for row in emb_rows if row[0]})
+    embedding_count = len(emb_rows)
     roles = [r.role_name for r in (user.roles or [])]
     identity_code = None
     identity_type = None
@@ -92,11 +99,38 @@ def _serialize_portal_user(db: Session, user: User) -> dict:
         "roles": roles,
         "identity_type": identity_type,
         "identity_code": identity_code,
-        "face_enrolled": user.face_enrolled,
+        "face_enrolled": embedding_count > 0,
         "enrolled_poses": poses,
-        "embedding_count": len(user.embeddings or []),
+        "embedding_count": embedding_count,
         "updated_at": user.updated_at.isoformat() if user.updated_at else None,
         "consent": serialize_consent_status(latest_consent),
+    }
+
+
+@router.get("/bootstrap")
+def get_portal_bootstrap(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Single-round-trip bootstrap for /enroll: Google SSO config + optional signed-in user + consent policy."""
+    google = {
+        "enabled": settings.GOOGLE_SSO_ENABLED,
+        "allowed_domains": list(settings.GOOGLE_ALLOWED_DOMAINS),
+    }
+    user_payload = None
+    policy_payload = None
+    try:
+        user = get_current_portal_user(request, db)
+        user_payload = _serialize_portal_user(db, user)
+        if not user_payload["consent"]["has_consented"]:
+            policy_payload = get_consent_policy_document()
+    except HTTPException:
+        user_payload = None
+
+    return {
+        "google": google,
+        "user": user_payload,
+        "policy": policy_payload,
     }
 
 
