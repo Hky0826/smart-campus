@@ -693,17 +693,18 @@ def push_sync_to_all_edges(db: Optional[Session] = None) -> None:
 async def edge_control_websocket(websocket: WebSocket):
     """Outbound device-initiated WebSocket for NAT-friendly instant revocations and sync triggers."""
     db = SessionLocal()
-    device = None
+    device_id: str | None = None
     try:
         device = _authenticate_device_websocket(websocket, db)
+        if device is not None:
+            device_id = str(device.device_id)
     finally:
         db.close()
 
-    if device is None:
+    if not device_id:
         await websocket.close(code=4401, reason="Unauthorized device")
         return
 
-    device_id = device.device_id
     await websocket.accept()
     loop = asyncio.get_running_loop()
     _WS_REGISTRY.register(device_id, websocket, loop)

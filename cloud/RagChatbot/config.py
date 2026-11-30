@@ -96,7 +96,7 @@ class RagSettings:
     LIVE_OUTPUT_SAMPLE_RATE: int = int(os.getenv("RAG_LIVE_OUTPUT_SAMPLE_RATE", "24000"))
     # Maximum duration (seconds) before an idle Live-API session is closed.
     LIVE_SESSION_TIMEOUT_SECONDS: int = int(
-        os.getenv("RAG_LIVE_SESSION_TIMEOUT_SECONDS", "60")
+        os.getenv("RAG_LIVE_SESSION_TIMEOUT_SECONDS", "480")
     )
     # Maximum allowed audio upload size in bytes (default 10 MB).
     AUDIO_MAX_UPLOAD_BYTES: int = int(os.getenv("RAG_AUDIO_MAX_UPLOAD_BYTES", "10485760"))

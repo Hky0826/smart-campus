@@ -30,6 +30,7 @@ except ImportError:
 
 from access_control.audio_io.audio_player import AudioPlayer
 from access_control.audio_io.config import AudioIOConfig
+from access_control.audio_io.echo_canceller import AcousticEchoCanceller
 
 from .api_client import KioskApiClient
 
@@ -75,6 +76,10 @@ DEFAULT_BARGE_RATIO = float(os.getenv("EDGE_LIVE_BARGE_RATIO", "0.60"))
 DEFAULT_PRE_ROLL_CHUNKS = int(os.getenv("EDGE_LIVE_PRE_ROLL_CHUNKS", "3"))
 DEFAULT_MIC_BLOCKSIZE = int(os.getenv("EDGE_LIVE_MIC_BLOCKSIZE", "640"))  # 40ms @ 16kHz
 DEFAULT_OUTPUT_BLOCKSIZE = int(os.getenv("EDGE_LIVE_OUTPUT_BLOCKSIZE", "960"))  # 40ms @ 24kHz
+DEFAULT_AEC_ENABLED = os.getenv("EDGE_LIVE_AEC_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+DEFAULT_BARGE_CONFIRM_FRAMES = max(1, int(os.getenv("EDGE_LIVE_BARGE_CONFIRM_FRAMES", "2")))
+DEFAULT_ECHO_WINDOW_SEC = float(os.getenv("EDGE_LIVE_ECHO_WINDOW_SEC", "0.35"))
+DEFAULT_AEC_BARGE_RATIO = float(os.getenv("EDGE_LIVE_AEC_BARGE_RATIO", "0.14"))
 
 
 def _filter_and_calculate_rms(
@@ -150,7 +155,7 @@ class _LiveDuplexWorker(QThread):
 
     def run(self) -> None:
         self._stop_requested.clear()
-        max_reconnect_attempts = 3
+        max_reconnect_attempts = 6
         backoff_seconds = 1.0
         attempt = 0
         try:
@@ -183,7 +188,7 @@ class _LiveDuplexWorker(QThread):
                     self.errorOccurred.emit("Voice connection interrupted. Reconnecting...")
                     if self._stop_requested.wait(backoff_seconds):
                         break
-                    backoff_seconds = min(4.0, backoff_seconds * 2.0)
+                    backoff_seconds = min(5.0, backoff_seconds * 1.5)
                 except Exception as exc:
                     if self._stop_requested.is_set():
                         break
@@ -202,7 +207,7 @@ class _LiveDuplexWorker(QThread):
                     self.errorOccurred.emit("Voice connection interrupted. Reconnecting...")
                     if self._stop_requested.wait(backoff_seconds):
                         break
-                    backoff_seconds = min(4.0, backoff_seconds * 2.0)
+                    backoff_seconds = min(5.0, backoff_seconds * 1.5)
         finally:
             self.listeningChanged.emit(False)
             self.busyChanged.emit(False)
@@ -220,6 +225,14 @@ class _LiveDuplexWorker(QThread):
 
         playback_busy_until = 0.0
         last_speaker_rms = 0.0
+        aec = (
+            AcousticEchoCanceller(
+                mic_sample_rate=16000,
+                block_size=DEFAULT_MIC_BLOCKSIZE,
+            )
+            if DEFAULT_AEC_ENABLED
+            else None
+        )
         last_user_query = [""]
         last_assistant_text = [""]
         last_citations: list[list[Any]] = [[]]
@@ -296,7 +309,13 @@ class _LiveDuplexWorker(QThread):
             return "stopped"
 
         try:
-            async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20, close_timeout=1.5) as ws:
+            async with websockets.connect(
+                ws_url,
+                ping_interval=25,
+                ping_timeout=45,
+                open_timeout=15,
+                close_timeout=1.5,
+            ) as ws:
                 self._ws = ws
                 self.listeningChanged.emit(True)
 
@@ -344,14 +363,18 @@ class _LiveDuplexWorker(QThread):
                                 samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
                                 pcm_bytes = (samples * self._output_gain).clip(-32768, 32767).astype(np.int16).tobytes()
 
-                            # Compute outgoing speaker RMS for dynamic echo cancellation / barge threshold
-                            spk_samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
-                            spk_rms = float(np.sqrt(np.mean(spk_samples * spk_samples))) if spk_samples.size > 0 else 0.0
+                            # Compute outgoing speaker RMS and feed AEC reference buffer (24 kHz -> 16 kHz)
+                            if aec is not None:
+                                spk_rms = aec.feed_speaker_pcm(pcm_bytes, sample_rate=24000)
+                            else:
+                                spk_samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+                                spk_rms = float(np.sqrt(np.mean(spk_samples * spk_samples))) if spk_samples.size > 0 else 0.0
                             last_speaker_rms = spk_rms
                             self.assistantAudioLevelChanged.emit(min(1.0, max(0.0, spk_rms / 2500.0)))
 
                             duration = len(pcm_bytes) / 48000.0
-                            hangover_sec = max(0.35, self._cooling_off_ms / 1000.0)
+                            min_hangover = 0.40 if aec is not None else 0.35
+                            hangover_sec = max(min_hangover, self._cooling_off_ms / 1000.0)
                             playback_busy_until = max(playback_busy_until, time.monotonic()) + duration + hangover_sec
                             try:
                                 await loop.run_in_executor(None, output_stream.write, pcm_bytes)
@@ -418,10 +441,12 @@ class _LiveDuplexWorker(QThread):
                             elif event in ("user_transcript", "transcript"):
                                 text = data.get("text", "")
                                 if text:
-                                    if last_user_query[0] and last_user_query[0] != text:
+                                    # Only commit a previous turn if the assistant had already responded;
+                                    # incremental ASR updates for the current user turn should refine in-place
+                                    # instead of prematurely clearing the in-flight STT bubble.
+                                    if last_user_query[0] and last_assistant_text[0] and last_user_query[0] != text:
                                         commit_in_flight()
                                     last_user_query[0] = text
-                                    last_assistant_text[0] = ""
                                     self.userTranscriptReceived.emit(text)
                                     edge_timing.log_receive(
                                         "TRANSCRIPT",
@@ -533,6 +558,8 @@ class _LiveDuplexWorker(QThread):
                                 edge_timing.log_receive("INTERRUPTED", turn_id=msg_turn_id)
                                 playback_busy_until = 0.0
                                 last_speaker_rms = 0.0
+                                if aec is not None:
+                                    aec.clear_reference_queue()
                                 if self._audio_play_queue:
                                     while not self._audio_play_queue.empty():
                                         try:
@@ -568,6 +595,7 @@ class _LiveDuplexWorker(QThread):
                     is_speaking = False
                     silence_started = 0.0
                     consecutive_barge_count = 0
+                    barge_pre_roll: collections.deque[bytes] = collections.deque(maxlen=DEFAULT_BARGE_CONFIRM_FRAMES)
 
                     sos = None
                     zi = None
@@ -590,7 +618,11 @@ class _LiveDuplexWorker(QThread):
                                 # Drop microphone chunks until backend emits ready event
                                 continue
 
-                            # High-pass filter (150 Hz) and calculate RMS
+                            # Adaptive Acoustic Echo Cancellation (subtracts known speaker playback)
+                            if aec is not None:
+                                pcm_chunk = aec.process_mic_pcm(pcm_chunk)
+
+                            # High-pass filter (150 Hz) and calculate RMS on echo-cancelled audio
                             rms, zi = _filter_and_calculate_rms(pcm_chunk, sos, zi)
                             now = time.monotonic()
                             is_playing = (now < playback_busy_until) or (
@@ -601,16 +633,32 @@ class _LiveDuplexWorker(QThread):
                             else:
                                 self.userAudioLevelChanged.emit(0.0)
 
-                            # Echo suppression & dynamic adaptive barge-in
+                            # Echo suppression & multi-frame adaptive barge-in
                             if is_playing:
+                                ref_rms = max(
+                                    last_speaker_rms,
+                                    aec.recent_speaker_rms(DEFAULT_ECHO_WINDOW_SEC, now=now) if aec is not None else 0.0,
+                                )
+                                effective_barge_ratio = (
+                                    min(self._barge_ratio, DEFAULT_AEC_BARGE_RATIO)
+                                    if aec is not None
+                                    else self._barge_ratio
+                                )
+                                barge_margin = 60.0 if aec is not None else 120.0
                                 dynamic_barge_thresh = max(
                                     self._barge_threshold,
-                                    self._barge_ratio * last_speaker_rms + 100.0,
+                                    effective_barge_ratio * ref_rms + barge_margin,
                                 )
                                 if rms >= dynamic_barge_thresh:
+                                    consecutive_barge_count += 1
+                                    barge_pre_roll.append(pcm_chunk)
+                                    if consecutive_barge_count < DEFAULT_BARGE_CONFIRM_FRAMES:
+                                        continue
                                     consecutive_barge_count = 0
                                     playback_busy_until = 0.0
                                     last_speaker_rms = 0.0
+                                    if aec is not None:
+                                        aec.clear_reference_queue()
                                     commit_in_flight()
                                     if self._audio_play_queue:
                                         while not self._audio_play_queue.empty():
@@ -630,15 +678,20 @@ class _LiveDuplexWorker(QThread):
                                         self.speechStateChanged.emit(True)
                                     silence_started = 0.0
                                     try:
-                                        turn_audio_bytes_sent[0] += len(pcm_chunk)
-                                        await ws.send(pcm_chunk)
+                                        while barge_pre_roll:
+                                            buffered = barge_pre_roll.popleft()
+                                            turn_audio_bytes_sent[0] += len(buffered)
+                                            await ws.send(buffered)
                                     except Exception:
                                         break
                                 else:
-                                    # Drop speaker echo locally: never send to Gemini Live
+                                    # Drop residual speaker echo locally: never send to Gemini Live
+                                    consecutive_barge_count = 0
+                                    barge_pre_roll.clear()
                                     continue
                             else:
                                 consecutive_barge_count = 0
+                                barge_pre_roll.clear()
                                 # Continuous streaming: send microphone audio continuously while assistant is not playing.
                                 # This ensures Gemini Live's ASR pipeline receives unbroken audio frames (mirroring
                                 # test_chatbot_rbac.py) and completely eliminates the ~17.5s inactivity timeout freeze.
@@ -652,7 +705,8 @@ class _LiveDuplexWorker(QThread):
                                 if rms >= self._speech_threshold:
                                     if not is_speaking:
                                         is_speaking = True
-                                        commit_in_flight()
+                                        if last_assistant_text[0]:
+                                            commit_in_flight()
                                         turn_speech_onset_mono[0] = time.monotonic()
                                         turn_id[0] = f"turn_{int(time.time() * 1000)}"
                                         turn_audio_bytes_sent[0] = len(pcm_chunk)
@@ -900,7 +954,7 @@ class ChatbotController(QObject):
     def startVoiceLoop(self) -> None:
         if self._muted:
             return
-        if self._worker and self._worker.isRunning():
+        if self._worker is not None and (self._worker.isRunning() or not self._worker.isFinished()):
             return
         self._error = ""
         self._partial_text = ""

@@ -337,6 +337,8 @@ class GeminiLiveSession:
         self._input_activity_open = False
         self._greeting_sent = False
         self._greeting_in_progress = False
+        self._tool_call_pending = False
+        self._renewing = False
         self._active_language_codes: list[str] | None = None
         self._session_switched_language: str | None = None
 
@@ -357,7 +359,12 @@ class GeminiLiveSession:
                 return
 
             if self.is_connected:
-                await self._close_unlocked(preserve_resumption=True)
+                self._renewing = True
+                try:
+                    await self._close_unlocked(preserve_resumption=True)
+                except Exception:
+                    self._renewing = False
+                    raise
             else:
                 await self._discard_pending_events()
 
@@ -427,6 +434,7 @@ class GeminiLiveSession:
                         raise GeminiLiveSessionError("Gemini Live session connection failed") from last_connect_exc
 
             self._renew_requested = False
+            self._renewing = False
             self._connected_at = time.monotonic()
             self._reader_task = asyncio.create_task(self._reader(), name="gemini-live-reader")
             logger.info(
@@ -466,27 +474,46 @@ class GeminiLiveSession:
     async def send_audio(self, audio_bytes: bytes) -> None:
         if not audio_bytes:
             return
-        if self._greeting_in_progress:
-            # Gating: Drop ambient mic audio while greeting turn is generating to avoid 409 collisions
+        if self._greeting_in_progress or self._tool_call_pending:
+            # Gating: Drop mic audio while greeting or a tool call is pending to prevent
+            # Gemini Live 1008 Policy Violation / 409 collisions on send_realtime_input.
             return
         await self.start()
-        try:
-            async with self._send_lock:
-                await asyncio.wait_for(
-                    self._session.send_realtime_input(
-                        audio=types.Blob(
-                            data=audio_bytes,
-                            mime_type=f"audio/pcm;rate={rag_settings.LIVE_INPUT_SAMPLE_RATE}",
-                        )
-                    ),
-                    timeout=rag_settings.LIVE_IO_TIMEOUT_SECONDS,
-                )
-        except Exception as exc:
-            raise GeminiLiveSessionError("Gemini Live audio send failed") from exc
+        for attempt in range(2):
+            try:
+                async with self._send_lock:
+                    if not self._session:
+                        raise GeminiLiveSessionError("Gemini Live session not connected")
+                    await asyncio.wait_for(
+                        self._session.send_realtime_input(
+                            audio=types.Blob(
+                                data=audio_bytes,
+                                mime_type=f"audio/pcm;rate={rag_settings.LIVE_INPUT_SAMPLE_RATE}",
+                            )
+                        ),
+                        timeout=rag_settings.LIVE_IO_TIMEOUT_SECONDS,
+                    )
+                return
+            except Exception as exc:
+                if attempt == 0:
+                    logger.warning("Gemini Live audio send transient error (%s); attempting transparent reconnect", exc)
+                    async with self._connect_lock:
+                        await self._close_unlocked(preserve_resumption=True)
+                    await self.start()
+                    continue
+                raise GeminiLiveSessionError("Gemini Live audio send failed") from exc
 
     async def end_user_turn(self) -> None:
-        """Signal Gemini Live that the user's speech activity has finished."""
-        if not self.is_connected or not self._session:
+        """Signal Gemini Live that the user's speech activity has finished.
+
+        Explicit ActivityEnd is ONLY valid when automatic activity detection is
+        disabled (`LIVE_MANUAL_ACTIVITY=True`). Sending ActivityEnd while server
+        automatic VAD is active causes Gemini Live to reject the frame / close
+        the WebSocket with 1007/1008.
+        """
+        if not rag_settings.LIVE_MANUAL_ACTIVITY:
+            return
+        if not self.is_connected or not self._session or self._tool_call_pending:
             return
         try:
             async with self._send_lock:
@@ -557,8 +584,11 @@ class GeminiLiveSession:
         Consumes audio, transcripts, and handles tool calls in real time as they arrive.
         """
         await self.start()
-        while self.is_connected:
+        while self.is_connected or self._renewing:
             try:
+                if not self.is_connected and self._renewing:
+                    await asyncio.sleep(0.05)
+                    continue
                 event = await self._events.get()
                 event_type = event.get("type")
 
@@ -573,83 +603,87 @@ class GeminiLiveSession:
 
                 elif event_type == "tool_call":
                     calls = event.get("calls") or []
-                    for raw_call in calls:
-                        call = dict(raw_call)
-                        call_name = call.get("name") or "process_campus_request"
-                        args = call.get("args") or {}
-                        if call_name == "set_session_language":
-                            target = args.get("target_language") or "en"
-                            ack = args.get("acknowledgment_message")
-                            result = await self.switch_language(target, ack)
-                            func_response = types.FunctionResponse(
-                                name=call_name,
-                                id=call.get("id"),
-                                response=result,
-                            )
-                            async with self._send_lock:
-                                await self._session.send_tool_response(
-                                    function_responses=[func_response]
+                    self._tool_call_pending = True
+                    try:
+                        for raw_call in calls:
+                            call = dict(raw_call)
+                            call_name = call.get("name") or "process_campus_request"
+                            args = call.get("args") or {}
+                            if call_name == "set_session_language":
+                                target = args.get("target_language") or "en"
+                                ack = args.get("acknowledgment_message")
+                                result = await self.switch_language(target, ack)
+                                func_response = types.FunctionResponse(
+                                    name=call_name,
+                                    id=call.get("id"),
+                                    response=result,
                                 )
-                        elif call_name == "exit_chat_session":
-                            farewell = args.get("farewell_message") or "Thank you for visiting Quest International University. Have a wonderful day!"
-                            if on_tool_call:
-                                call["farewell_message"] = farewell
-                                await on_tool_call(call)
-                            func_response = types.FunctionResponse(
-                                name=call_name,
-                                id=call.get("id"),
-                                response={
-                                    "status": "success",
-                                    "message": "Session exit initiated.",
-                                    "farewell_message": farewell,
-                                },
-                            )
-                            async with self._send_lock:
-                                await self._session.send_tool_response(
-                                    function_responses=[func_response]
+                                async with self._send_lock:
+                                    await self._session.send_tool_response(
+                                        function_responses=[func_response]
+                                    )
+                            elif call_name == "exit_chat_session":
+                                farewell = args.get("farewell_message") or "Thank you for visiting Quest International University. Have a wonderful day!"
+                                if on_tool_call:
+                                    call["farewell_message"] = farewell
+                                    await on_tool_call(call)
+                                func_response = types.FunctionResponse(
+                                    name=call_name,
+                                    id=call.get("id"),
+                                    response={
+                                        "status": "success",
+                                        "message": "Session exit initiated.",
+                                        "farewell_message": farewell,
+                                    },
                                 )
-                        elif on_tool_call:
-                            raw_query = args.get("query") or args.get("transcript") or self._transcript.strip()
-                            call["transcript"] = str(raw_query or "").strip()
-                            call["query"] = call["transcript"]
-                            if call["transcript"] and not self._transcript:
-                                self._transcript = call["transcript"]
-                                if on_transcript:
-                                    res = on_transcript(self._transcript)
-                                    if asyncio.iscoroutine(res):
-                                        await res
-                            try:
-                                result = await on_tool_call(call)
-                            except Exception as exc:
-                                logger.warning("Live tool call failed name=%s: %s", call_name, exc)
-                                result = {
-                                    "answer": "I could not process that request right now.",
-                                    "status": "error",
-                                    "sources": [],
-                                    "route": "UNIVERSITY_INFO",
-                                }
-                            answer_text = (
-                                result.get("answer")
-                                or result.get("response_text")
-                                or result.get("grounded_context")
-                                or ""
-                            )
-                            sources = result.get("sources") or result.get("citations") or []
-                            func_response = types.FunctionResponse(
-                                name=call_name,
-                                id=call.get("id"),
-                                response={
-                                    "answer": answer_text,
-                                    "response_text": answer_text,
-                                    "status": result.get("status", "ok"),
-                                    "sources": sources,
-                                    "route": result.get("route", "UNIVERSITY_INFO"),
-                                },
-                            )
-                            async with self._send_lock:
-                                await self._session.send_tool_response(
-                                    function_responses=[func_response]
+                                async with self._send_lock:
+                                    await self._session.send_tool_response(
+                                        function_responses=[func_response]
+                                    )
+                            elif on_tool_call:
+                                raw_query = args.get("query") or args.get("transcript") or self._transcript.strip()
+                                call["transcript"] = str(raw_query or "").strip()
+                                call["query"] = call["transcript"]
+                                if call["transcript"] and not self._transcript:
+                                    self._transcript = call["transcript"]
+                                    if on_transcript:
+                                        res = on_transcript(self._transcript)
+                                        if asyncio.iscoroutine(res):
+                                            await res
+                                try:
+                                    result = await on_tool_call(call)
+                                except Exception as exc:
+                                    logger.warning("Live tool call failed name=%s: %s", call_name, exc)
+                                    result = {
+                                        "answer": "I could not process that request right now.",
+                                        "status": "error",
+                                        "sources": [],
+                                        "route": "UNIVERSITY_INFO",
+                                    }
+                                answer_text = (
+                                    result.get("answer")
+                                    or result.get("response_text")
+                                    or result.get("grounded_context")
+                                    or ""
                                 )
+                                sources = result.get("sources") or result.get("citations") or []
+                                func_response = types.FunctionResponse(
+                                    name=call_name,
+                                    id=call.get("id"),
+                                    response={
+                                        "answer": answer_text,
+                                        "response_text": answer_text,
+                                        "status": result.get("status", "ok"),
+                                        "sources": sources,
+                                        "route": result.get("route", "UNIVERSITY_INFO"),
+                                    },
+                                )
+                                async with self._send_lock:
+                                    await self._session.send_tool_response(
+                                        function_responses=[func_response]
+                                    )
+                    finally:
+                        self._tool_call_pending = False
 
                 elif event_type == "audio":
                     data = event.get("data")
@@ -744,61 +778,64 @@ class GeminiLiveSession:
                     if self._transcript:
                         await _maybe_await(on_transcript, self._transcript)
                 elif event_type == "tool_call":
-                    calls = event.get("calls") or []
-                    if tool_called or not calls:
-                        raise GeminiLiveSessionError("Live issued an invalid or duplicate backend tool call")
-                    tool_called = True
-                    call = dict(calls[0])
-                    call_name = call.get("name") or "process_campus_request"
-                    args = call.get("args") or {}
+                    try:
+                        calls = event.get("calls") or []
+                        if tool_called or not calls:
+                            raise GeminiLiveSessionError("Live issued an invalid or duplicate backend tool call")
+                        tool_called = True
+                        call = dict(calls[0])
+                        call_name = call.get("name") or "process_campus_request"
+                        args = call.get("args") or {}
 
-                    if call_name == "set_session_language":
-                        target = args.get("target_language") or "en"
-                        ack = args.get("acknowledgment_message")
-                        tool_response_payload = await self.switch_language(target, ack)
-                    elif call_name == "exit_chat_session":
-                        farewell = args.get("farewell_message") or "Thank you for visiting Quest International University. Have a wonderful day!"
-                        if on_tool_call:
-                            call["farewell_message"] = farewell
-                            await on_tool_call(call)
-                        tool_response_payload = {
-                            "status": "success",
-                            "message": "Session exit initiated.",
-                            "farewell_message": farewell,
-                        }
-                    else:
-                        if on_tool_call is None:
-                            raise GeminiLiveSessionError("Live requested a tool without a backend handler")
-                        raw_query = args.get("query") or args.get("transcript") or self._transcript.strip()
-                        call["transcript"] = str(raw_query or "").strip()
-                        call["query"] = call["transcript"]
-                        result = await on_tool_call(call)
+                        if call_name == "set_session_language":
+                            target = args.get("target_language") or "en"
+                            ack = args.get("acknowledgment_message")
+                            tool_response_payload = await self.switch_language(target, ack)
+                        elif call_name == "exit_chat_session":
+                            farewell = args.get("farewell_message") or "Thank you for visiting Quest International University. Have a wonderful day!"
+                            if on_tool_call:
+                                call["farewell_message"] = farewell
+                                await on_tool_call(call)
+                            tool_response_payload = {
+                                "status": "success",
+                                "message": "Session exit initiated.",
+                                "farewell_message": farewell,
+                            }
+                        else:
+                            if on_tool_call is None:
+                                raise GeminiLiveSessionError("Live requested a tool without a backend handler")
+                            raw_query = args.get("query") or args.get("transcript") or self._transcript.strip()
+                            call["transcript"] = str(raw_query or "").strip()
+                            call["query"] = call["transcript"]
+                            result = await on_tool_call(call)
 
-                        answer_text = (
-                            result.get("answer")
-                            or result.get("response_text")
-                            or result.get("grounded_context")
-                            or ""
+                            answer_text = (
+                                result.get("answer")
+                                or result.get("response_text")
+                                or result.get("grounded_context")
+                                or ""
+                            )
+                            sources = result.get("sources") or result.get("citations") or []
+                            tool_response_payload = {
+                                "answer": answer_text,
+                                "response_text": answer_text,
+                                "status": result.get("status", "ok"),
+                                "sources": sources,
+                                "route": result.get("route", "UNIVERSITY_INFO"),
+                            }
+                        response = types.FunctionResponse(
+                            name=call_name,
+                            id=call.get("id"),
+                            response=tool_response_payload,
                         )
-                        sources = result.get("sources") or result.get("citations") or []
-                        tool_response_payload = {
-                            "answer": answer_text,
-                            "response_text": answer_text,
-                            "status": result.get("status", "ok"),
-                            "sources": sources,
-                            "route": result.get("route", "UNIVERSITY_INFO"),
-                        }
-                    response = types.FunctionResponse(
-                        name=call_name,
-                        id=call.get("id"),
-                        response=tool_response_payload,
-                    )
-                    async with self._send_lock:
-                        await asyncio.wait_for(
-                            self._session.send_tool_response(function_responses=[response]),
-                            timeout=rag_settings.LIVE_IO_TIMEOUT_SECONDS,
-                        )
-                    approved = True
+                        async with self._send_lock:
+                            await asyncio.wait_for(
+                                self._session.send_tool_response(function_responses=[response]),
+                                timeout=rag_settings.LIVE_IO_TIMEOUT_SECONDS,
+                            )
+                        approved = True
+                    finally:
+                        self._tool_call_pending = False
                 elif event_type == "audio":
                     if on_audio is not None and event.get("data"):
                         await _maybe_await(on_audio, event["data"])
@@ -958,6 +995,7 @@ class GeminiLiveSession:
         self._input_activity_open = False
         self._greeting_sent = False
         self._greeting_in_progress = False
+        self._tool_call_pending = False
         self._closed_at = time.monotonic()
         await self._discard_pending_events()
 
@@ -1023,6 +1061,7 @@ class GeminiLiveSession:
 
                         if content is None:
                             if tool_calls:
+                                self._tool_call_pending = True
                                 logger.info("Gemini Live tool call received count=%d", len(tool_calls))
                                 await self._events.put({"type": "tool_call", "calls": tool_calls})
                             error = getattr(response, "error", None)
@@ -1044,6 +1083,7 @@ class GeminiLiveSession:
                                 if function_call is not None:
                                     add_tool_call(function_call)
                         if tool_calls:
+                            self._tool_call_pending = True
                             logger.info("Gemini Live tool call received count=%d", len(tool_calls))
                             await self._events.put({"type": "tool_call", "calls": tool_calls})
 
