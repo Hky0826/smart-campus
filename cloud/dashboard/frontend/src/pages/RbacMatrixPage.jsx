@@ -727,10 +727,23 @@ export function RbacMatrixPage() {
                           <div>
                             <div className="text-sm font-bold text-slate-900 dark:text-slate-100">{g.group_name}</div>
                             <div className="text-[11px] text-slate-500">
-                              {g.role_names.length ? g.role_names.join(', ') : 'No roles'}
+                              {g.role_names.length ? g.role_names.join(', ') : 'No whole roles'}
+                              {g.dynamic_user_count > 0 ? ` · ${g.dynamic_user_count} via dynamic rule${g.dynamic_user_count === 1 ? '' : 's'}` : ''}
                               {g.user_count > 0 ? ` · +${g.user_count} user${g.user_count === 1 ? '' : 's'}` : ''}
                               {inherited && ' · Inherited from node'}
                             </div>
+                            {Array.isArray(g.rule_summaries) && g.rule_summaries.length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-1">
+                                {g.rule_summaries.map((rs, idx) => (
+                                  <span
+                                    key={idx}
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-500/15 text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+                                  >
+                                    {rs}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           </div>
                           <input
                             type="checkbox"

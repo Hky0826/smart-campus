@@ -11,9 +11,11 @@ import {
   Edit3,
   KeyRound,
   Lock,
+  Plus,
   ScanFace,
   Trash2,
   User,
+  X,
 } from 'lucide-react';
 import { cloudApi, formatDateTime } from '../lib/cloudApi';
 import { useToast } from '../providers/ToastProvider';
@@ -43,6 +45,11 @@ export function UserDetailPage() {
   const [editOpen, setEditOpen] = useState(false);
   const [faceOpen, setFaceOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [attachModalOpen, setAttachModalOpen] = useState(false);
+  const [attachType, setAttachType] = useState('STUDENT');
+  const [attachForm, setAttachForm] = useState({});
+  const [attaching, setAttaching] = useState(false);
+  const [removeProfileTarget, setRemoveProfileTarget] = useState(null);
 
   const { data: detail, isLoading, error } = useQuery({
     queryKey: ['user-detail', userId],
@@ -135,6 +142,127 @@ export function UserDetailPage() {
       navigate('/dashboard/users');
     } catch (err) {
       toast.error(err.message);
+    }
+  };
+
+  const missingProfileTypes = [
+    !u.student && 'STUDENT',
+    !u.staff && 'STAFF',
+    !u.lecturer && 'LECTURER',
+    !u.visitor && 'VISITOR',
+    !u.admin && 'ADMIN',
+  ].filter(Boolean);
+
+  const activeProfileCount = [u.student, u.staff, u.lecturer, u.visitor, u.admin].filter(Boolean).length;
+
+  const nodeLabelForId = (nid) => {
+    if (nid == null) return null;
+    const found = (refs?.nodes || []).find((n) => Number(n.node_id) === Number(nid));
+    return found?.room_label || `Node #${nid}`;
+  };
+
+  const openAttachModal = () => {
+    const first = missingProfileTypes[0];
+    if (!first) return;
+    setAttachType(first);
+    setAttachForm({
+      programme_id: '',
+      faculty_id: '',
+      intake: '202407',
+      enrolled_since: new Date().toISOString().slice(0, 10),
+      enrollment_status: 'ACTIVE',
+      department_id: '',
+      position: '',
+      staff_type: 'ADMINISTRATIVE',
+      office_node_id: '',
+      id_number: '',
+      organization: '',
+      visit_purpose: '',
+      access_expiry: new Date(Date.now() + 86_400_000).toISOString().slice(0, 16),
+      admin_type: 'SYSTEM_ADMIN',
+      password: '',
+    });
+    setAttachModalOpen(true);
+  };
+
+  const handleAttachProfile = async (e) => {
+    e.preventDefault();
+    setAttaching(true);
+    try {
+      if (attachType === 'STUDENT') {
+        await cloudApi.post('/api/iam/students', {
+          user_id: u.user_id,
+          programme_id: attachForm.programme_id,
+          faculty_id: attachForm.faculty_id,
+          intake: parseInt(attachForm.intake, 10),
+          enrollment_status: attachForm.enrollment_status || 'ACTIVE',
+          enrolled_since: attachForm.enrolled_since,
+        });
+      } else if (attachType === 'STAFF') {
+        await cloudApi.post('/api/iam/staff', {
+          user_id: u.user_id,
+          department_id: attachForm.department_id,
+          position: attachForm.position || 'Staff',
+          staff_type: attachForm.staff_type || 'ADMINISTRATIVE',
+          office_node_id: attachForm.office_node_id ? parseInt(attachForm.office_node_id, 10) : null,
+        });
+      } else if (attachType === 'LECTURER') {
+        await cloudApi.post('/api/iam/lecturers', {
+          user_id: u.user_id,
+          faculty_id: attachForm.faculty_id,
+          department_id: attachForm.department_id,
+          position: attachForm.position || 'Lecturer',
+          office_node_id: attachForm.office_node_id ? parseInt(attachForm.office_node_id, 10) : null,
+        });
+      } else if (attachType === 'VISITOR') {
+        await cloudApi.post('/api/iam/visitors', {
+          user_id: u.user_id,
+          id_number: (attachForm.id_number || '').trim(),
+          organization: (attachForm.organization || '').trim() || null,
+          visit_purpose: (attachForm.visit_purpose || '').trim() || null,
+          access_expiry: new Date(attachForm.access_expiry).toISOString(),
+          registered_by: 1,
+        });
+      } else if (attachType === 'ADMIN') {
+        await cloudApi.post('/api/iam/admins', {
+          user_id: u.user_id,
+          admin_type: attachForm.admin_type || 'SYSTEM_ADMIN',
+          department_id: attachForm.department_id,
+          office_node_id: attachForm.office_node_id ? parseInt(attachForm.office_node_id, 10) : null,
+          password: attachForm.password,
+        });
+      }
+
+      // Ensure corresponding core role is attached if missing
+      const matchingRole = (refs?.roles || []).find((r) => r.role_name === attachType);
+      const currentRoleIds = (u.roles || []).map((r) => r.role_id);
+      if (matchingRole && !currentRoleIds.includes(matchingRole.role_id)) {
+        await cloudApi.put(`/api/iam/users/${u.user_id}`, {
+          role_ids: [...currentRoleIds, matchingRole.role_id],
+        });
+      }
+
+      toast.success(`Attached ${attachType} profile to ${u.full_name}.`);
+      setAttachModalOpen(false);
+      invalidate();
+    } catch (err) {
+      toast.error(err.message || 'Failed to attach profile.');
+    } finally {
+      setAttaching(false);
+    }
+  };
+
+  const handleRemoveProfile = async () => {
+    if (!removeProfileTarget) return;
+    const { endpoint, label } = removeProfileTarget;
+    try {
+      await cloudApi.delete(endpoint);
+      toast.success(`Removed ${label} profile.`);
+      invalidate();
+    } catch (err) {
+      toast.error(err.message || 'Failed to remove profile.');
+    } finally {
+      setRemoveProfileTarget(null);
     }
   };
 
@@ -248,25 +376,46 @@ export function UserDetailPage() {
 
       {tab === 'profile' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-6">
-          <div>
-            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">Core Identity</h2>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              <InfoTile label="Given Name" value={u.given_name} />
-              <InfoTile label="Family Name" value={u.family_name} />
-              <InfoTile label="Email" value={u.email} mono />
-              <InfoTile label="Last Known Location" value={u.location_label} />
-              <InfoTile label="Enrolled At" value={formatDateTime(u.enrolled_at)} />
-              <InfoTile label="Last Seen" value={formatDateTime(u.last_seen)} />
-            </div>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">Core Identity</h2>
+            {missingProfileTypes.length > 0 && (
+              <button
+                type="button"
+                onClick={openAttachModal}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30 hover:bg-indigo-100"
+              >
+                <Plus className="w-3.5 h-3.5" /> Attach Profile
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <InfoTile label="Given Name" value={u.given_name} />
+            <InfoTile label="Family Name" value={u.family_name} />
+            <InfoTile label="Email" value={u.email} mono />
+            <InfoTile label="Last Known Location" value={u.location_label} />
+            <InfoTile label="Enrolled At" value={formatDateTime(u.enrolled_at)} />
+            <InfoTile label="Last Seen" value={formatDateTime(u.last_seen)} />
           </div>
 
           {u.student && (
             <div>
-              <h2 className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 mb-3">Student Record</h2>
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">Student Record</h2>
+                {activeProfileCount > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setRemoveProfileTarget({ endpoint: `/api/iam/students/${u.student.student_id}`, label: 'Student' })}
+                    className="text-[11px] font-bold text-red-600 hover:underline"
+                  >
+                    Remove Student Profile
+                  </button>
+                )}
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 <InfoTile label="Student ID" value={u.student.student_id} mono />
                 <InfoTile label="Intake" value={u.student.intake} mono />
                 <InfoTile label="Programme" value={u.student.program || u.student.programme_id} />
+                <InfoTile label="Study Level" value={u.student.study_level || 'DEGREE'} />
                 <InfoTile label="Faculty" value={u.student.faculty || u.student.faculty_id} />
                 <InfoTile label="Status" value={u.student.enrollment_status} />
                 <InfoTile label="Enrolled Since" value={u.student.enrolled_since} />
@@ -276,36 +425,96 @@ export function UserDetailPage() {
 
           {u.lecturer && (
             <div>
-              <h2 className="text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400 mb-3">Lecturer Record</h2>
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">Lecturer Record</h2>
+                {activeProfileCount > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setRemoveProfileTarget({ endpoint: `/api/iam/lecturers/${u.lecturer.lecturer_id}`, label: 'Lecturer' })}
+                    className="text-[11px] font-bold text-red-600 hover:underline"
+                  >
+                    Remove Lecturer Profile
+                  </button>
+                )}
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 <InfoTile label="Lecturer ID" value={u.lecturer.lecturer_id} mono />
                 <InfoTile label="Position" value={u.lecturer.position} />
                 <InfoTile label="Department" value={u.lecturer.department || u.lecturer.department_id} />
                 <InfoTile label="Faculty" value={u.lecturer.faculty || u.lecturer.faculty_id} />
+                <InfoTile label="Office" value={nodeLabelForId(u.lecturer.office_node_id)} />
               </div>
             </div>
           )}
 
           {u.staff && (
             <div>
-              <h2 className="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 mb-3">Staff Record</h2>
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">Staff Record</h2>
+                {activeProfileCount > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setRemoveProfileTarget({ endpoint: `/api/iam/staff/${u.staff.staff_id}`, label: 'Staff' })}
+                    className="text-[11px] font-bold text-red-600 hover:underline"
+                  >
+                    Remove Staff Profile
+                  </button>
+                )}
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 <InfoTile label="Staff ID" value={u.staff.staff_id} mono />
+                <InfoTile label="Staff Type" value={u.staff.staff_type} />
                 <InfoTile label="Position" value={u.staff.position} />
                 <InfoTile label="Department" value={u.staff.department || u.staff.department_id} />
+                <InfoTile label="Office" value={nodeLabelForId(u.staff.office_node_id)} />
               </div>
             </div>
           )}
 
           {u.visitor && (
             <div>
-              <h2 className="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400 mb-3">Visitor Pass</h2>
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">Visitor Pass</h2>
+                {activeProfileCount > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setRemoveProfileTarget({ endpoint: `/api/iam/visitors/${u.visitor.visitor_id}`, label: 'Visitor' })}
+                    className="text-[11px] font-bold text-red-600 hover:underline"
+                  >
+                    Remove Visitor Profile
+                  </button>
+                )}
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 <InfoTile label="Visitor ID" value={u.visitor.visitor_id} mono />
                 <InfoTile label="ID Number" value={u.visitor.id_number} mono />
                 <InfoTile label="Organization" value={u.visitor.organization} />
                 <InfoTile label="Purpose" value={u.visitor.visit_purpose} />
+                <InfoTile label="Access Start" value={formatDateTime(u.visitor.access_start)} />
                 <InfoTile label="Access Expiry" value={formatDateTime(u.visitor.access_expiry)} />
+              </div>
+            </div>
+          )}
+
+          {u.admin && (
+            <div>
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">Admin Record</h2>
+                {activeProfileCount > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setRemoveProfileTarget({ endpoint: `/api/iam/admins/${u.admin.admin_id}`, label: 'Admin' })}
+                    className="text-[11px] font-bold text-red-600 hover:underline"
+                  >
+                    Remove Admin Profile
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <InfoTile label="Admin ID" value={u.admin.admin_id} mono />
+                <InfoTile label="Privilege" value={u.admin.admin_type} />
+                <InfoTile label="Department" value={u.admin.department || u.admin.department_id} />
+                <InfoTile label="Office" value={nodeLabelForId(u.admin.office_node_id)} />
               </div>
             </div>
           )}
@@ -526,6 +735,267 @@ export function UserDetailPage() {
 
       <UserFormModal open={editOpen} user={u} refs={refs} onClose={() => setEditOpen(false)} onSaved={invalidate} />
       <FaceEnrollModal open={faceOpen} user={u} onClose={() => setFaceOpen(false)} onEnrolled={invalidate} />
+
+      {attachModalOpen && (
+        <div
+          className="fixed inset-0 z-[85] flex items-center justify-center bg-slate-900/50 p-4"
+          onClick={() => setAttachModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                Attach Additional Profile — {u.full_name}
+              </h3>
+              <button type="button" onClick={() => setAttachModalOpen(false)} className="p-1 text-slate-400">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleAttachProfile} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Profile Type *</label>
+                <select
+                  value={attachType}
+                  onChange={(e) => setAttachType(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                >
+                  {missingProfileTypes.map((pt) => (
+                    <option key={pt} value={pt}>
+                      {pt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {attachType === 'STUDENT' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Programme *</label>
+                    <select
+                      required
+                      value={attachForm.programme_id || ''}
+                      onChange={(e) => {
+                        const pid = e.target.value;
+                        const prog = (refs?.programmes || []).find((p) => p.programme_id === pid);
+                        setAttachForm((f) => ({ ...f, programme_id: pid, faculty_id: prog?.faculty_id || f.faculty_id }));
+                      }}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    >
+                      <option value="">Select programme...</option>
+                      {(refs?.programmes || []).map((p) => (
+                        <option key={p.programme_id} value={p.programme_id}>
+                          {p.programme_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Faculty *</label>
+                    <select
+                      required
+                      value={attachForm.faculty_id || ''}
+                      onChange={(e) => setAttachForm((f) => ({ ...f, faculty_id: e.target.value }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    >
+                      <option value="">Select faculty...</option>
+                      {(refs?.faculties || []).map((f) => (
+                        <option key={f.faculty_id} value={f.faculty_id}>
+                          {f.faculty_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Intake (6 digits) *</label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={6}
+                      pattern="\d{6}"
+                      value={attachForm.intake || ''}
+                      onChange={(e) => setAttachForm((f) => ({ ...f, intake: e.target.value.replace(/\D/g, '').slice(0, 6) }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Enrolled Since *</label>
+                    <input
+                      type="date"
+                      required
+                      value={attachForm.enrolled_since || ''}
+                      onChange={(e) => setAttachForm((f) => ({ ...f, enrolled_since: e.target.value }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {(attachType === 'STAFF' || attachType === 'LECTURER' || attachType === 'ADMIN') && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Department *</label>
+                    <select
+                      required
+                      value={attachForm.department_id || ''}
+                      onChange={(e) => setAttachForm((f) => ({ ...f, department_id: e.target.value }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    >
+                      <option value="">Select department...</option>
+                      {(refs?.departments || []).map((d) => (
+                        <option key={d.department_id} value={d.department_id}>
+                          {d.department_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {attachType === 'LECTURER' && (
+                    <div>
+                      <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Faculty *</label>
+                      <select
+                        required
+                        value={attachForm.faculty_id || ''}
+                        onChange={(e) => setAttachForm((f) => ({ ...f, faculty_id: e.target.value }))}
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                      >
+                        <option value="">Select faculty...</option>
+                        {(refs?.faculties || []).map((f) => (
+                          <option key={f.faculty_id} value={f.faculty_id}>
+                            {f.faculty_name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {attachType === 'STAFF' && (
+                    <div>
+                      <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Staff Type *</label>
+                      <select
+                        value={attachForm.staff_type || 'ADMINISTRATIVE'}
+                        onChange={(e) => setAttachForm((f) => ({ ...f, staff_type: e.target.value }))}
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                      >
+                        {['ADMINISTRATIVE', 'TECHNICAL', 'SECURITY', 'FACILITIES', 'OTHER'].map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {attachType === 'ADMIN' ? (
+                    <>
+                      <div>
+                        <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Admin Type *</label>
+                        <select
+                          value={attachForm.admin_type || 'SYSTEM_ADMIN'}
+                          onChange={(e) => setAttachForm((f) => ({ ...f, admin_type: e.target.value }))}
+                          className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                        >
+                          <option value="SYSTEM_ADMIN">SYSTEM_ADMIN</option>
+                          <option value="CONTENT_ADMIN">CONTENT_ADMIN</option>
+                          <option value="SUPER_ADMIN">SUPER_ADMIN</option>
+                        </select>
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Initial Password *</label>
+                        <input
+                          type="password"
+                          required
+                          value={attachForm.password || ''}
+                          onChange={(e) => setAttachForm((f) => ({ ...f, password: e.target.value }))}
+                          className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <div>
+                      <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Position *</label>
+                      <input
+                        type="text"
+                        required
+                        value={attachForm.position || ''}
+                        onChange={(e) => setAttachForm((f) => ({ ...f, position: e.target.value }))}
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {attachType === 'VISITOR' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">ID Number *</label>
+                    <input
+                      type="text"
+                      required
+                      value={attachForm.id_number || ''}
+                      onChange={(e) => setAttachForm((f) => ({ ...f, id_number: e.target.value }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Organization</label>
+                    <input
+                      type="text"
+                      value={attachForm.organization || ''}
+                      onChange={(e) => setAttachForm((f) => ({ ...f, organization: e.target.value }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Access Expiry *</label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={attachForm.access_expiry || ''}
+                      onChange={(e) => setAttachForm((f) => ({ ...f, access_expiry: e.target.value }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Visit Purpose</label>
+                    <input
+                      type="text"
+                      value={attachForm.visit_purpose || ''}
+                      onChange={(e) => setAttachForm((f) => ({ ...f, visit_purpose: e.target.value }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setAttachModalOpen(false)}
+                  className="px-4 py-2 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={attaching}
+                  className="px-4 py-2 rounded-xl text-sm font-bold bg-indigo-600 text-white disabled:opacity-50"
+                >
+                  {attaching ? 'Attaching...' : 'Attach Profile'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(removeProfileTarget)}
+        title={`Remove ${removeProfileTarget?.label} Profile`}
+        message={`Remove the ${removeProfileTarget?.label} profile from ${u.full_name}? Their other profiles and core user account will remain intact.`}
+        confirmLabel="Remove Profile"
+        onConfirm={handleRemoveProfile}
+        onCancel={() => setRemoveProfileTarget(null)}
+      />
       <ConfirmDialog
         open={confirmDelete}
         title="Delete User Account"

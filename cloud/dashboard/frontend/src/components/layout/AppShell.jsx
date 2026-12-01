@@ -7,6 +7,7 @@ import {
   CalendarClock,
   ChevronLeft,
   ChevronRight,
+  ClipboardList,
   Cpu,
   GraduationCap,
   Grid3x3,
@@ -51,6 +52,7 @@ const NAV_GROUPS = [
       { to: '/dashboard/mapping', label: 'Campus Map', icon: Map, module: 'mapping' },
       { to: '/dashboard/access-logs', label: 'Access Logs', icon: Activity, module: 'infra' },
       { to: '/dashboard/sessions', label: 'Active Sessions', icon: KeyRound, module: 'infra' },
+      { to: '/dashboard/audit-trail', label: 'Audit Trail', icon: ClipboardList, module: 'infra' },
     ],
   },
   {

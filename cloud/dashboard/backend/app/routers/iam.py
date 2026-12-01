@@ -25,12 +25,16 @@ from app.models.models import (
     UserImage, UserFaceEmbedding, AuthenticationLog, JWTSession, CourseEnrollment, Course, Appointment,
     Device, DeviceRBAC, NodeRBAC, Building, Floorplan,
     AccessGroup, AccessGroupRole, AccessGroupUser, NodeAccessGroup, DeviceAccessGroup,
-    NodeUserAccess, DeviceUserAccess,
+    NodeUserAccess, DeviceUserAccess, SYSTEM_ROLE_NAMES,
 )
 from app.schemas import schemas
 from app.services.rbac_resolver import (
     _load_group_memberships,
+    _load_group_memberships_detailed,
+    build_rule_summaries,
+    evaluate_membership_rules,
     explain_user_access_for_target,
+    parse_membership_rules,
     resolve_all_device_policies,
     resolve_all_node_policies,
 )
@@ -351,68 +355,170 @@ def _replace_user_enrollment(
 
 router = APIRouter(prefix="/iam", tags=["Identity & Access Management"])
 
+def _schedule_edge_sync(background_tasks: Optional[BackgroundTasks]) -> None:
+    fn = push_sync_to_all_edges or _push_sync_to_all_edges
+    if background_tasks is not None and fn is not None:
+        background_tasks.add_task(fn)
+
+
+def _touch_user(user: Optional[User]) -> None:
+    if user is not None:
+        user.updated_at = datetime.datetime.utcnow()
+
+
 # ==========================================
-# ROLES CRUD (SYSTEM_ADMIN or SUPER_ADMIN)
+# ROLES GOVERNANCE (5 Fixed Core Institutional Roles)
 # ==========================================
 @router.get("/roles", response_model=List[schemas.RoleResponse])
 def list_roles(db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    return db.query(Role).all()
+    return db.query(Role).order_by(Role.role_id.asc()).all()
+
 
 @router.post("/roles", response_model=schemas.RoleResponse)
 def create_role(role_in: schemas.RoleCreate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    existing = db.query(Role).filter_by(role_name=role_in.role_name.upper()).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="Role already exists")
-    role = Role(role_name=role_in.role_name.upper(), description=role_in.description)
-    db.add(role)
-    db.commit()
-    db.refresh(role)
-    return role
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            "Custom role creation is disabled. Core institutional roles are fixed; "
+            "use Access Groups with dynamic rules for fine-grained access control."
+        ),
+    )
+
 
 @router.put("/roles/{role_id}", response_model=schemas.RoleResponse)
-def update_role(role_id: int, role_in: schemas.RoleUpdate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def update_role(
+    role_id: int,
+    role_in: schemas.RoleUpdate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
     role = db.query(Role).filter_by(role_id=role_id).first()
     if not role:
         raise HTTPException(status_code=404, detail="Role not found")
-        
+
+    is_protected = bool(getattr(role, "is_system", False)) or role.role_name.upper() in SYSTEM_ROLE_NAMES
     if role_in.role_name is not None:
-        role_name_upper = role_in.role_name.upper()
+        role_name_upper = role_in.role_name.strip().upper()
+        if is_protected and role_name_upper != role.role_name.upper():
+            raise HTTPException(status_code=400, detail="System role names cannot be modified")
+        if not role_name_upper:
+            raise HTTPException(status_code=400, detail="Role name cannot be empty")
         existing = db.query(Role).filter_by(role_name=role_name_upper).first()
         if existing and existing.role_id != role_id:
             raise HTTPException(status_code=400, detail="Role name already registered")
         role.role_name = role_name_upper
-        
+
     if role_in.description is not None:
         role.description = role_in.description
-        
+
+    record_audit(
+        db,
+        actor_user_id=current_admin.user_id,
+        action="role_updated",
+        target_type="role",
+        target_id=str(role.role_id),
+        result="success",
+        details={"role_name": role.role_name, "description": role.description},
+    )
     db.commit()
     db.refresh(role)
+    _schedule_edge_sync(background_tasks)
     return role
 
+
 @router.delete("/roles/{role_id}")
-def delete_role(role_id: int, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def delete_role(
+    role_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
     role = db.query(Role).filter_by(role_id=role_id).first()
     if not role:
         raise HTTPException(status_code=404, detail="Role not found")
+    if bool(getattr(role, "is_system", False)) or role.role_name.upper() in SYSTEM_ROLE_NAMES:
+        raise HTTPException(status_code=403, detail="System roles cannot be deleted")
     user_count = len(role.users)
     if user_count > 0:
         raise HTTPException(
-            status_code=400, 
-            detail=f"Cannot delete role: {user_count} active user(s) are associated with this role"
+            status_code=400,
+            detail=f"Cannot delete role: {user_count} active user(s) are associated with this role",
         )
+    role_name = role.role_name
     db.delete(role)
+    record_audit(
+        db,
+        actor_user_id=current_admin.user_id,
+        action="role_deleted",
+        target_type="role",
+        target_id=str(role_id),
+        result="success",
+        details={"role_name": role_name},
+    )
     db.commit()
+    _schedule_edge_sync(background_tasks)
     return {"detail": "Role deleted successfully"}
 
 # ==========================================
 # ACCESS GROUPS CRUD (SYSTEM_ADMIN or SUPER_ADMIN)
 # ==========================================
-def _serialize_access_group(group: AccessGroup) -> schemas.AccessGroupResponse:
+def _validate_and_normalize_membership_rules(
+    db: Session,
+    rules: Optional[List[schemas.AccessGroupRule]],
+) -> List[dict]:
+    if not rules:
+        return []
+    known_roles = {r.role_name.upper() for r in db.query(Role).all()}
+    known_faculties = {f.faculty_id for f in db.query(Faculty).all()}
+    known_programmes = {p.programme_id for p in db.query(Programme).all()}
+    known_departments = {d.department_id for d in db.query(Department).all()}
+    known_courses = {c.course_id for c in db.query(Course).all()}
+
+    normalized = parse_membership_rules(rules)
+    if len(normalized) != len(rules):
+        raise HTTPException(status_code=400, detail="Each membership rule must specify at least one condition")
+
+    for rule in normalized:
+        if "semester" in rule and "course_id" not in rule:
+            raise HTTPException(status_code=400, detail="A rule specifying 'semester' must also specify 'course_id'")
+        if "role_name" in rule and rule["role_name"] not in known_roles:
+            raise HTTPException(status_code=400, detail=f"Unknown role_name '{rule['role_name']}' in membership rule")
+        if "faculty_id" in rule and rule["faculty_id"] not in known_faculties:
+            raise HTTPException(status_code=400, detail=f"Unknown faculty_id '{rule['faculty_id']}' in membership rule")
+        if "programme_id" in rule and rule["programme_id"] not in known_programmes:
+            raise HTTPException(status_code=400, detail=f"Unknown programme_id '{rule['programme_id']}' in membership rule")
+        if "department_id" in rule and rule["department_id"] not in known_departments:
+            raise HTTPException(status_code=400, detail=f"Unknown department_id '{rule['department_id']}' in membership rule")
+        if "course_id" in rule and rule["course_id"] not in known_courses:
+            raise HTTPException(status_code=400, detail=f"Unknown course_id '{rule['course_id']}' in membership rule")
+
+    return normalized
+
+
+def _serialize_access_group(
+    group: AccessGroup,
+    db: Optional[Session] = None,
+    *,
+    dynamic_user_ids: Optional[set[int]] = None,
+    rule_summaries: Optional[List[str]] = None,
+) -> schemas.AccessGroupResponse:
+    parsed_rules = parse_membership_rules(getattr(group, "membership_rules", None))
+    if dynamic_user_ids is None:
+        dynamic_user_ids = evaluate_membership_rules(db, parsed_rules) if (db is not None and parsed_rules) else set()
+    if rule_summaries is None:
+        rule_summaries = build_rule_summaries(db, parsed_rules) if (db is not None and parsed_rules) else []
+
+    static_user_ids = {u.user_id for u in (group.users or []) if u.is_active}
+    role_user_ids = {u.user_id for r in (group.roles or []) for u in (r.users or []) if u.is_active}
+    effective_user_ids = static_user_ids | role_user_ids | set(dynamic_user_ids)
+
     return schemas.AccessGroupResponse(
         group_id=group.group_id,
         group_name=group.group_name,
         description=group.description,
         created_at=group.created_at,
+        updated_at=getattr(group, "updated_at", None),
         roles=[schemas.RoleResponse.model_validate(r) for r in sorted(group.roles or [], key=lambda x: x.role_id)],
         users=[
             schemas.AccessGroupUserSummary(
@@ -423,6 +529,10 @@ def _serialize_access_group(group: AccessGroup) -> schemas.AccessGroupResponse:
             )
             for u in sorted(group.users or [], key=lambda x: (x.given_name.lower(), x.family_name.lower()))
         ],
+        membership_rules=[schemas.AccessGroupRule(**r) for r in parsed_rules],
+        rule_summaries=rule_summaries,
+        dynamic_user_count=len(dynamic_user_ids),
+        effective_user_count=len(effective_user_ids),
         node_count=len(group.node_links or []),
         device_count=len(group.device_links or []),
     )
@@ -433,7 +543,7 @@ def list_access_groups(db: Session = Depends(get_db), current_admin=Depends(veri
     groups = (
         db.query(AccessGroup)
         .options(
-            selectinload(AccessGroup.roles),
+            selectinload(AccessGroup.roles).selectinload(Role.users),
             selectinload(AccessGroup.users),
             selectinload(AccessGroup.node_links),
             selectinload(AccessGroup.device_links),
@@ -441,7 +551,66 @@ def list_access_groups(db: Session = Depends(get_db), current_admin=Depends(veri
         .order_by(AccessGroup.group_id.asc())
         .all()
     )
-    return [_serialize_access_group(g) for g in groups]
+    _, _, group_dynamic_users, _ = _load_group_memberships_detailed(db)
+    return [
+        _serialize_access_group(
+            g,
+            db,
+            dynamic_user_ids=group_dynamic_users.get(g.group_id, set()),
+        )
+        for g in groups
+    ]
+
+
+@router.post("/access-groups/preview-rules", response_model=schemas.AccessGroupPreviewResponse)
+def preview_access_group_rules(
+    payload: schemas.AccessGroupPreviewRequest,
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    unique_role_ids = sorted(set(payload.role_ids or []))
+    unique_user_ids = sorted(set(payload.user_ids or []))
+    roles = (
+        db.query(Role).options(selectinload(Role.users)).filter(Role.role_id.in_(unique_role_ids)).all()
+        if unique_role_ids
+        else []
+    )
+    if len(roles) != len(unique_role_ids):
+        raise HTTPException(status_code=400, detail="One or more role_ids do not exist")
+    users = db.query(User).filter(User.user_id.in_(unique_user_ids)).all() if unique_user_ids else []
+    if len(users) != len(unique_user_ids):
+        raise HTTPException(status_code=400, detail="One or more user_ids do not exist")
+
+    normalized_rules = _validate_and_normalize_membership_rules(db, payload.membership_rules)
+    dynamic_user_ids = evaluate_membership_rules(db, normalized_rules) if normalized_rules else set()
+    role_user_ids = {u.user_id for r in roles for u in (r.users or []) if u.is_active}
+    static_user_ids = {u.user_id for u in users if u.is_active}
+    combined_ids = role_user_ids | static_user_ids | dynamic_user_ids
+
+    matched_users = (
+        db.query(User)
+        .filter(User.user_id.in_(combined_ids), User.is_active.is_(True))
+        .all()
+        if combined_ids
+        else []
+    )
+    matched_users_sorted = sorted(matched_users, key=lambda x: (x.given_name.lower(), x.family_name.lower(), x.user_id))
+    return schemas.AccessGroupPreviewResponse(
+        total_matched=len(matched_users_sorted),
+        role_matched_count=len(role_user_ids),
+        dynamic_matched_count=len(dynamic_user_ids),
+        static_user_count=len(static_user_ids),
+        rule_summaries=build_rule_summaries(db, normalized_rules),
+        sample_users=[
+            schemas.AccessGroupUserSummary(
+                user_id=u.user_id,
+                full_name=u.full_name,
+                email=u.email,
+                is_active=u.is_active,
+            )
+            for u in matched_users_sorted[:25]
+        ],
+    )
 
 
 @router.post("/access-groups", response_model=schemas.AccessGroupResponse, status_code=status.HTTP_201_CREATED)
@@ -467,7 +636,13 @@ def create_access_group(
     if len(users) != len(unique_user_ids):
         raise HTTPException(status_code=400, detail="One or more user_ids do not exist")
 
-    group = AccessGroup(group_name=name, description=group_in.description)
+    normalized_rules = _validate_and_normalize_membership_rules(db, group_in.membership_rules)
+
+    group = AccessGroup(
+        group_name=name,
+        description=group_in.description,
+        membership_rules=normalized_rules or None,
+    )
     group.roles = roles
     group.users = users
     db.add(group)
@@ -480,13 +655,17 @@ def create_access_group(
         target_type="access_group",
         target_id=str(group.group_id),
         result="success",
-        details={"group_name": name, "role_ids": unique_role_ids, "user_ids": unique_user_ids},
+        details={
+            "group_name": name,
+            "role_ids": unique_role_ids,
+            "user_ids": unique_user_ids,
+            "membership_rules": normalized_rules,
+        },
     )
     db.commit()
     db.refresh(group)
-    if push_sync_to_all_edges:
-        background_tasks.add_task(push_sync_to_all_edges)
-    return _serialize_access_group(group)
+    _schedule_edge_sync(background_tasks)
+    return _serialize_access_group(group, db)
 
 
 @router.put("/access-groups/{group_id}", response_model=schemas.AccessGroupResponse)
@@ -500,7 +679,7 @@ def update_access_group(
     group = (
         db.query(AccessGroup)
         .options(
-            selectinload(AccessGroup.roles),
+            selectinload(AccessGroup.roles).selectinload(Role.users),
             selectinload(AccessGroup.users),
             selectinload(AccessGroup.node_links),
             selectinload(AccessGroup.device_links),
@@ -541,6 +720,12 @@ def update_access_group(
             raise HTTPException(status_code=400, detail="One or more user_ids do not exist")
         group.users = users
 
+    if group_in.membership_rules is not None:
+        normalized_rules = _validate_and_normalize_membership_rules(db, group_in.membership_rules)
+        group.membership_rules = normalized_rules or None
+
+    group.updated_at = datetime.datetime.utcnow()
+
     record_audit(
         db,
         actor_user_id=current_admin.user_id,
@@ -552,13 +737,13 @@ def update_access_group(
             "group_name": group.group_name,
             "role_ids": [r.role_id for r in group.roles],
             "user_ids": [u.user_id for u in group.users],
+            "membership_rules": parse_membership_rules(group.membership_rules),
         },
     )
     db.commit()
     db.refresh(group)
-    if push_sync_to_all_edges:
-        background_tasks.add_task(push_sync_to_all_edges)
-    return _serialize_access_group(group)
+    _schedule_edge_sync(background_tasks)
+    return _serialize_access_group(group, db)
 
 
 @router.delete("/access-groups/{group_id}")
@@ -583,8 +768,7 @@ def delete_access_group(
         details={"group_name": name},
     )
     db.commit()
-    if push_sync_to_all_edges:
-        background_tasks.add_task(push_sync_to_all_edges)
+    _schedule_edge_sync(background_tasks)
     return {"detail": "Access group deleted successfully"}
 
 # ==========================================
@@ -1040,7 +1224,11 @@ def get_user_effective_access(user_id: int, db: Session = Depends(get_db), curre
     )
     node_policies = resolve_all_node_policies(db)
     device_policies = resolve_all_device_policies(db)
-    group_roles, group_users, group_names = _load_group_memberships(db)
+    group_roles, group_static_users, group_dynamic_users, group_names = _load_group_memberships_detailed(db)
+    group_users = {
+        gid: set(group_static_users.get(gid, set())) | set(group_dynamic_users.get(gid, set()))
+        for gid in set(group_static_users.keys()) | set(group_dynamic_users.keys())
+    }
 
     doors = []
     allowed_count = 0
@@ -1059,6 +1247,8 @@ def get_user_effective_access(user_id: int, db: Session = Depends(get_db), curre
                 direct_role_ids=dev_pol["direct_role_ids"],
                 direct_user_ids=dev_pol["direct_user_ids"],
                 scope_label="device rule",
+                group_static_users=group_static_users,
+                group_dynamic_users=group_dynamic_users,
             )
         else:
             source = "NODE_INHERITED"
@@ -1075,6 +1265,8 @@ def get_user_effective_access(user_id: int, db: Session = Depends(get_db), curre
                     direct_role_ids=node_pol["direct_role_ids"],
                     direct_user_ids=node_pol["direct_user_ids"],
                     scope_label="node rule",
+                    group_static_users=group_static_users,
+                    group_dynamic_users=group_dynamic_users,
                 )
             else:
                 role_granted, grant_reason = False, None
@@ -1379,6 +1571,7 @@ async def commit_users_csv_import(
                 user_id=user.user_id,
                 department_id=p["department_id"],
                 position=p["position"],
+                staff_type=p.get("staff_type") or "ADMINISTRATIVE",
             ))
         elif row["role"] == "VISITOR":
             vid = p.get("visitor_id") or generate_unique_id(db, Visitor, "VIS-", "visitor_id")
@@ -1414,7 +1607,7 @@ async def commit_users_csv_import(
     }
 
 @router.post("/users", response_model=schemas.UserResponse)
-def create_user(user_in: schemas.UserCreate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def create_user(user_in: schemas.UserCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     if db.query(User).filter_by(email=user_in.email).first():
         raise HTTPException(status_code=400, detail="email already taken")
     
@@ -1441,10 +1634,11 @@ def create_user(user_in: schemas.UserCreate, db: Session = Depends(get_db), curr
     db.add(user)
     db.commit()
     db.refresh(user)
+    _schedule_edge_sync(background_tasks)
     return user
 
 @router.put("/users/{user_id}", response_model=schemas.UserResponse)
-def update_user(user_id: int, user_in: schemas.UserUpdate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def update_user(user_id: int, user_in: schemas.UserUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     user = db.query(User).filter_by(user_id=user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -1465,27 +1659,32 @@ def update_user(user_id: int, user_in: schemas.UserUpdate, db: Session = Depends
         if field in ["role_id", "role_ids"]:
             continue
         setattr(user, field, val)
+    _touch_user(user)
         
     db.commit()
     db.refresh(user)
+    _schedule_edge_sync(background_tasks)
     return user
 
 @router.post("/users/{user_id}/toggle-active")
-def toggle_user_active(user_id: int, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def toggle_user_active(user_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     user = db.query(User).filter_by(user_id=user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     user.is_active = not user.is_active
+    _touch_user(user)
     db.commit()
+    _schedule_edge_sync(background_tasks)
     return {"detail": f"User status updated. Active: {user.is_active}"}
 
 @router.delete("/users/{user_id}")
-def delete_user(user_id: int, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def delete_user(user_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     user = db.query(User).filter_by(user_id=user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     db.delete(user)
     db.commit()
+    _schedule_edge_sync(background_tasks)
     return {"detail": "User deleted successfully"}
 
 # ==========================================
@@ -1496,7 +1695,7 @@ def list_students(db: Session = Depends(get_db), current_admin=Depends(verify_sy
     return db.query(Student).all()
 
 @router.post("/students", response_model=schemas.StudentResponse)
-def create_student(student_in: schemas.StudentCreate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def create_student(student_in: schemas.StudentCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     intake = normalize_intake(student_in.intake)
     student_id = student_in.student_id
     if not student_id:
@@ -1562,12 +1761,14 @@ def create_student(student_in: schemas.StudentCreate, db: Session = Depends(get_
         enrolled_since=student_in.enrolled_since
     )
     db.add(student)
+    _touch_user(user)
     db.commit()
     db.refresh(student)
+    _schedule_edge_sync(background_tasks)
     return student
 
 @router.put("/students/{student_id}", response_model=schemas.StudentResponse)
-def update_student(student_id: str, student_in: schemas.StudentUpdate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def update_student(student_id: str, student_in: schemas.StudentUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     student = db.query(Student).filter_by(student_id=student_id).first()
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
@@ -1578,6 +1779,7 @@ def update_student(student_id: str, student_in: schemas.StudentUpdate, db: Sessi
     faculty = student_data.pop("faculty", None)
     programme_id = student_data.pop("programme_id", None)
     faculty_id = student_data.pop("faculty_id", None)
+    student_data.pop("study_level", None)
     
     # Update Student fields
     for field, val in student_data.items():
@@ -1597,21 +1799,25 @@ def update_student(student_id: str, student_in: schemas.StudentUpdate, db: Sessi
     # Update User fields if provided
     if user_data:
         apply_user_update(db, student.user, user_data)
+    _touch_user(student.user)
             
     db.commit()
     db.refresh(student)
+    _schedule_edge_sync(background_tasks)
     return student
 
 @router.delete("/students/{student_id}")
-def delete_student(student_id: str, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def delete_student(student_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     student = db.query(Student).filter_by(student_id=student_id).first()
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
     user = student.user
     db.delete(student)
     db.flush()
+    _touch_user(user)
     check_and_delete_user_if_orphaned(db, user)
     db.commit()
+    _schedule_edge_sync(background_tasks)
     return {"detail": "Student profile deleted successfully"}
 
 # ==========================================
@@ -1622,7 +1828,7 @@ def list_lecturers(db: Session = Depends(get_db), current_admin=Depends(verify_s
     return db.query(Lecturer).all()
 
 @router.post("/lecturers", response_model=schemas.LecturerResponse)
-def create_lecturer(lecturer_in: schemas.LecturerCreate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def create_lecturer(lecturer_in: schemas.LecturerCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     # 1. Determine lecturer_id
     lecturer_id = lecturer_in.lecturer_id
     if not lecturer_id:
@@ -1691,12 +1897,14 @@ def create_lecturer(lecturer_in: schemas.LecturerCreate, db: Session = Depends(g
         office_node_id=lecturer_in.office_node_id
     )
     db.add(lecturer)
+    _touch_user(user)
     db.commit()
     db.refresh(lecturer)
+    _schedule_edge_sync(background_tasks)
     return lecturer
 
 @router.put("/lecturers/{lecturer_id}", response_model=schemas.LecturerResponse)
-def update_lecturer(lecturer_id: str, lecturer_in: schemas.LecturerUpdate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def update_lecturer(lecturer_id: str, lecturer_in: schemas.LecturerUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     lecturer = db.query(Lecturer).filter_by(lecturer_id=lecturer_id).first()
     if not lecturer:
         raise HTTPException(status_code=404, detail="Lecturer not found")
@@ -1737,21 +1945,25 @@ def update_lecturer(lecturer_id: str, lecturer_in: schemas.LecturerUpdate, db: S
         
     if user_data:
         apply_user_update(db, lecturer.user, user_data)
+    _touch_user(lecturer.user)
             
     db.commit()
     db.refresh(lecturer)
+    _schedule_edge_sync(background_tasks)
     return lecturer
 
 @router.delete("/lecturers/{lecturer_id}")
-def delete_lecturer(lecturer_id: str, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def delete_lecturer(lecturer_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     lecturer = db.query(Lecturer).filter_by(lecturer_id=lecturer_id).first()
     if not lecturer:
         raise HTTPException(status_code=404, detail="Lecturer not found")
     user = lecturer.user
     db.delete(lecturer)
     db.flush()
+    _touch_user(user)
     check_and_delete_user_if_orphaned(db, user)
     db.commit()
+    _schedule_edge_sync(background_tasks)
     return {"detail": "Lecturer profile deleted successfully"}
 
 # ==========================================
@@ -1762,7 +1974,7 @@ def list_staff(db: Session = Depends(get_db), current_admin=Depends(verify_syste
     return db.query(Staff).all()
 
 @router.post("/staff", response_model=schemas.StaffResponse)
-def create_staff(staff_in: schemas.StaffCreate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def create_staff(staff_in: schemas.StaffCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     # 1. Determine staff_id
     staff_id = staff_in.staff_id
     if not staff_id:
@@ -1812,15 +2024,18 @@ def create_staff(staff_in: schemas.StaffCreate, db: Session = Depends(get_db), c
         user_id=user.user_id,
         department_id=dept.department_id,
         position=staff_in.position,
+        staff_type=staff_in.staff_type.value if hasattr(staff_in.staff_type, "value") else str(staff_in.staff_type or "ADMINISTRATIVE"),
         office_node_id=staff_in.office_node_id
     )
     db.add(staff)
+    _touch_user(user)
     db.commit()
     db.refresh(staff)
+    _schedule_edge_sync(background_tasks)
     return staff
 
 @router.put("/staff/{staff_id}", response_model=schemas.StaffResponse)
-def update_staff(staff_id: str, staff_in: schemas.StaffUpdate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def update_staff(staff_id: str, staff_in: schemas.StaffUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     staff = db.query(Staff).filter_by(staff_id=staff_id).first()
     if not staff:
         raise HTTPException(status_code=404, detail="Staff not found")
@@ -1834,6 +2049,9 @@ def update_staff(staff_id: str, staff_in: schemas.StaffUpdate, db: Session = Dep
     for field, val in staff_data.items():
         if hasattr(staff, field):
             setattr(staff, field, val)
+
+    if staff_type is not None:
+        staff.staff_type = staff_type.value if hasattr(staff_type, "value") else str(staff_type)
         
     if department_id is not None or department is not None:
         dept = resolve_department(db, department_id, department)
@@ -1841,21 +2059,25 @@ def update_staff(staff_id: str, staff_in: schemas.StaffUpdate, db: Session = Dep
         
     if user_data:
         apply_user_update(db, staff.user, user_data)
+    _touch_user(staff.user)
             
     db.commit()
     db.refresh(staff)
+    _schedule_edge_sync(background_tasks)
     return staff
 
 @router.delete("/staff/{staff_id}")
-def delete_staff(staff_id: str, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def delete_staff(staff_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     staff = db.query(Staff).filter_by(staff_id=staff_id).first()
     if not staff:
         raise HTTPException(status_code=404, detail="Staff not found")
     user = staff.user
     db.delete(staff)
     db.flush()
+    _touch_user(user)
     check_and_delete_user_if_orphaned(db, user)
     db.commit()
+    _schedule_edge_sync(background_tasks)
     return {"detail": "Staff profile deleted successfully"}
 
 # ==========================================
@@ -1866,7 +2088,7 @@ def list_visitors(db: Session = Depends(get_db), current_admin=Depends(verify_sy
     return db.query(Visitor).all()
 
 @router.post("/visitors", response_model=schemas.VisitorResponse)
-def create_visitor(visitor_in: schemas.VisitorCreate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def create_visitor(visitor_in: schemas.VisitorCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     # 1. Determine visitor_id
     visitor_id = visitor_in.visitor_id
     if not visitor_id:
@@ -1921,12 +2143,14 @@ def create_visitor(visitor_in: schemas.VisitorCreate, db: Session = Depends(get_
         registered_by=visitor_in.registered_by if visitor_in.registered_by else current_admin.user_id
     )
     db.add(visitor)
+    _touch_user(user)
     db.commit()
     db.refresh(visitor)
+    _schedule_edge_sync(background_tasks)
     return visitor
 
 @router.put("/visitors/{visitor_id}", response_model=schemas.VisitorResponse)
-def update_visitor(visitor_id: str, visitor_in: schemas.VisitorUpdate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def update_visitor(visitor_id: str, visitor_in: schemas.VisitorUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     visitor = db.query(Visitor).filter_by(visitor_id=visitor_id).first()
     if not visitor:
         raise HTTPException(status_code=404, detail="Visitor not found")
@@ -1940,21 +2164,25 @@ def update_visitor(visitor_id: str, visitor_in: schemas.VisitorUpdate, db: Sessi
         
     if user_data:
         apply_user_update(db, visitor.user, user_data)
+    _touch_user(visitor.user)
             
     db.commit()
     db.refresh(visitor)
+    _schedule_edge_sync(background_tasks)
     return visitor
 
 @router.delete("/visitors/{visitor_id}")
-def delete_visitor(visitor_id: str, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def delete_visitor(visitor_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     visitor = db.query(Visitor).filter_by(visitor_id=visitor_id).first()
     if not visitor:
         raise HTTPException(status_code=404, detail="Visitor not found")
     user = visitor.user
     db.delete(visitor)
     db.flush()
+    _touch_user(user)
     check_and_delete_user_if_orphaned(db, user)
     db.commit()
+    _schedule_edge_sync(background_tasks)
     return {"detail": "Visitor profile deleted successfully"}
 
 # ==========================================
@@ -1965,7 +2193,7 @@ def list_admins(db: Session = Depends(get_db), current_admin=Depends(verify_syst
     return db.query(Admin).all()
 
 @router.post("/admins", response_model=schemas.AdminResponse)
-def create_admin(admin_in: schemas.AdminCreate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def create_admin(admin_in: schemas.AdminCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     user_input = admin_in.user
     try:
         password = validate_strong_password(admin_in.password, name_parts=tuple(filter(None, (user_input.given_name if user_input else "", user_input.family_name if user_input else "", user_input.email if user_input else ""))))
@@ -2029,13 +2257,15 @@ def create_admin(admin_in: schemas.AdminCreate, db: Session = Depends(get_db), c
         must_change_password=True,
     )
     db.add(admin)
+    _touch_user(user)
     record_audit(db, actor_user_id=current_admin.user_id, action="admin_created", target_type="admin", target_id=admin_id, result="success")
     db.commit()
     db.refresh(admin)
+    _schedule_edge_sync(background_tasks)
     return admin
 
 @router.put("/admins/{admin_id}", response_model=schemas.AdminResponse)
-def update_admin(admin_id: str, admin_in: schemas.AdminUpdate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def update_admin(admin_id: str, admin_in: schemas.AdminUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     admin = db.query(Admin).filter_by(admin_id=admin_id).first()
     if not admin:
         raise HTTPException(status_code=404, detail="Admin not found")
@@ -2072,15 +2302,17 @@ def update_admin(admin_id: str, admin_in: schemas.AdminUpdate, db: Session = Dep
             
     if user_data:
         apply_user_update(db, admin.user, user_data)
+    _touch_user(admin.user)
 
     record_audit(db, actor_user_id=current_admin.user_id, action="admin_updated", target_type="admin", target_id=admin_id, result="success", details={"privilege": admin.admin_type})
             
     db.commit()
     db.refresh(admin)
+    _schedule_edge_sync(background_tasks)
     return admin
 
 @router.delete("/admins/{admin_id}")
-def delete_admin(admin_id: str, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def delete_admin(admin_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     if admin_id == current_admin.admin_id:
         raise HTTPException(status_code=400, detail="Cannot delete your own admin account")
     admin = db.query(Admin).filter_by(admin_id=admin_id).first()
@@ -2089,8 +2321,10 @@ def delete_admin(admin_id: str, db: Session = Depends(get_db), current_admin=Dep
     user = admin.user
     db.delete(admin)
     db.flush()
+    _touch_user(user)
     check_and_delete_user_if_orphaned(db, user)
     db.commit()
+    _schedule_edge_sync(background_tasks)
     return {"detail": "Admin profile deleted successfully"}
 
 @router.post("/users/{user_id}/upload-photo")

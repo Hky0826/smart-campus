@@ -106,12 +106,16 @@ class Edge(Base):
 # Category 1: Identity & Access Management (IAM)
 # ==========================================
 
+SYSTEM_ROLE_NAMES = frozenset({"ADMIN", "STAFF", "LECTURER", "STUDENT", "VISITOR"})
+
+
 class Role(Base):
     __tablename__ = "roles"
     
     role_id = Column(Integer, primary_key=True, autoincrement=True)
     role_name = Column(String(50), unique=True, nullable=False)
     description = Column(Text, nullable=True)
+    is_system = Column(Boolean, default=False, server_default="0", nullable=False)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     
     users = relationship("User", secondary="user_roles", back_populates="roles")
@@ -231,7 +235,7 @@ class Department(Base):
     __tablename__ = "departments"
     department_id = Column(String(50), primary_key=True)
     department_name = Column(String(150), nullable=False)
-    manager_id = Column(String(50), ForeignKey("staff.staff_id", use_alter=True, name="fk_departments_manager"), unique=True, nullable=False)
+    manager_id = Column(String(50), ForeignKey("staff.staff_id", use_alter=True, name="fk_departments_manager"), index=True, nullable=False)
     
     manager = relationship("Staff", foreign_keys=[manager_id], post_update=True)
 
@@ -239,7 +243,7 @@ class Faculty(Base):
     __tablename__ = "faculties"
     faculty_id = Column(String(50), primary_key=True)
     faculty_name = Column(String(150), nullable=False)
-    dean_id = Column(String(50), ForeignKey("staff.staff_id", use_alter=True, name="fk_faculties_dean"), unique=True, nullable=False)
+    dean_id = Column(String(50), ForeignKey("staff.staff_id", use_alter=True, name="fk_faculties_dean"), index=True, nullable=False)
     
     dean = relationship("Staff", foreign_keys=[dean_id], post_update=True)
 
@@ -248,7 +252,8 @@ class Programme(Base):
     programme_id = Column(String(50), primary_key=True)
     programme_name = Column(String(250), nullable=False)
     faculty_id = Column(String(50), ForeignKey("faculties.faculty_id"), nullable=False)
-    hop_id = Column(String(50), ForeignKey("staff.staff_id", use_alter=True, name="fk_programmes_hop"), unique=True, nullable=False)
+    study_level = Column(String(32), default="DEGREE", server_default="DEGREE", nullable=False)
+    hop_id = Column(String(50), ForeignKey("staff.staff_id", use_alter=True, name="fk_programmes_hop"), index=True, nullable=False)
     
     faculty = relationship("Faculty")
     hop = relationship("Staff", foreign_keys=[hop_id], post_update=True)
@@ -260,6 +265,7 @@ class Staff(Base):
     user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), unique=True, nullable=False)
     department_id = Column(String(50), ForeignKey("departments.department_id", ondelete="RESTRICT"), nullable=False)
     position = Column(String(100), nullable=False)
+    staff_type = Column(String(32), default="ADMINISTRATIVE", server_default="ADMINISTRATIVE", nullable=False)
     office_node_id = Column(Integer, ForeignKey("nodes.node_id", ondelete="SET NULL"), nullable=True)
     
     user = relationship("User", back_populates="staff")
@@ -273,10 +279,6 @@ class Staff(Base):
     @property
     def department(self):
         return self.department_rel.department_name if self.department_rel else ""
-        
-    @property
-    def staff_type(self):
-        return "ADMINISTRATIVE"
 
 class Student(Base):
     __tablename__ = "students"
@@ -301,6 +303,10 @@ class Student(Base):
     @property
     def faculty(self):
         return self.faculty_rel.faculty_name if self.faculty_rel else ""
+
+    @property
+    def study_level(self) -> Optional[str]:
+        return self.programme_rel.study_level if self.programme_rel else None
 
 class Lecturer(Base):
     __tablename__ = "lecturers"
@@ -572,7 +578,9 @@ class AccessGroup(Base):
     group_id = Column(Integer, primary_key=True, autoincrement=True)
     group_name = Column(String(100), unique=True, nullable=False)
     description = Column(Text, nullable=True)
+    membership_rules = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
 
     roles = relationship("Role", secondary="access_group_roles")
     users = relationship("User", secondary="access_group_users")

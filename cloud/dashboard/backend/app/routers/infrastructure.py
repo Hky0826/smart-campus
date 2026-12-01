@@ -31,7 +31,13 @@ from app.models.models import (
     NodeUserAccess, DeviceUserAccess,
 )
 from app.schemas import schemas
-from app.services.rbac_resolver import resolve_all_device_policies, resolve_all_node_policies
+from app.services.rbac_resolver import (
+    _load_group_memberships_detailed,
+    build_rule_summaries,
+    parse_membership_rules,
+    resolve_all_device_policies,
+    resolve_all_node_policies,
+)
 
 try:
     import sys as _sys, os as _os
@@ -1145,6 +1151,7 @@ def get_rbac_matrix(db: Session = Depends(get_db), current_admin=Depends(verify_
 
     node_policies = resolve_all_node_policies(db)
     device_policies = resolve_all_device_policies(db)
+    _, _, group_dynamic_users, _ = _load_group_memberships_detailed(db)
 
     direct_user_ids: set[int] = set()
     for pol in node_policies.values():
@@ -1216,6 +1223,9 @@ def get_rbac_matrix(db: Session = Depends(get_db), current_admin=Depends(verify_
                 "role_names": [r.role_name for r in sorted(g.roles or [], key=lambda x: x.role_id)],
                 "user_ids": sorted([u.user_id for u in (g.users or [])]),
                 "user_count": len(g.users or []),
+                "membership_rules": parse_membership_rules(getattr(g, "membership_rules", None)),
+                "rule_summaries": build_rule_summaries(db, getattr(g, "membership_rules", None)),
+                "dynamic_user_count": len(group_dynamic_users.get(g.group_id, set())),
             }
             for g in groups
         ],
@@ -1500,6 +1510,101 @@ def list_auth_logs_paginated(
                 "spoofing_passed": r.spoofing_passed,
                 "reason": r.reason or r.decision_reason,
                 "policy_version": r.policy_version,
+                "has_image": bool(r.image_path and not str(r.image_path).startswith("/") and ":" not in str(r.image_path)),
+                "timestamp": r.timestamp.isoformat() if r.timestamp else None,
+            }
+            for r in rows
+        ],
+        "total": total,
+        "page": safe_page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
+@router.get("/surveillance-logs/paginated")
+def list_surveillance_logs_paginated(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    q: str = Query("", max_length=120),
+    recognition_status: str = Query("ALL", alias="status"),
+    device_id: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    query = db.query(SurveillanceLog).options(
+        joinedload(SurveillanceLog.user),
+        joinedload(SurveillanceLog.device),
+    )
+    term = (q or "").strip()
+    if term:
+        pat = f"%{term}%"
+        bind = db.get_bind()
+        is_sqlite = bool(bind is not None and bind.dialect.name == "sqlite")
+        if is_sqlite:
+            full_name_expr = func.coalesce(User.given_name, "").op("||")(" ").op("||")(func.coalesce(User.family_name, ""))
+            rev_name_expr = func.coalesce(User.family_name, "").op("||")(" ").op("||")(func.coalesce(User.given_name, ""))
+        else:
+            full_name_expr = func.concat(func.coalesce(User.given_name, ""), " ", func.coalesce(User.family_name, ""))
+            rev_name_expr = func.concat(func.coalesce(User.family_name, ""), " ", func.coalesce(User.given_name, ""))
+        search_clauses = [
+            User.email.ilike(pat),
+            User.given_name.ilike(pat),
+            User.family_name.ilike(pat),
+            full_name_expr.ilike(pat),
+            rev_name_expr.ilike(pat),
+            SurveillanceLog.device_id.ilike(pat),
+            Device.device_name.ilike(pat),
+            SurveillanceLog.matched_template.ilike(pat),
+        ]
+        if term.lower() in "unknown":
+            search_clauses.append(SurveillanceLog.user_id.is_(None))
+        query = (
+            query.outerjoin(SurveillanceLog.user)
+            .outerjoin(SurveillanceLog.device)
+            .filter(or_(*search_clauses))
+        )
+    if recognition_status and recognition_status.upper() != "ALL":
+        query = query.filter(SurveillanceLog.recognition_status == recognition_status.upper())
+    if device_id:
+        query = query.filter(SurveillanceLog.device_id == device_id)
+    if date_from:
+        try:
+            dt_from = datetime.fromisoformat(date_from)
+            if len(date_from) <= 10:
+                dt_from = dt_from - timedelta(hours=8)
+            query = query.filter(SurveillanceLog.timestamp >= dt_from)
+        except ValueError:
+            pass
+    if date_to:
+        try:
+            dt_to = datetime.fromisoformat(date_to)
+            if len(date_to) <= 10:
+                dt_to = dt_to + timedelta(days=1) - timedelta(hours=8)
+            query = query.filter(SurveillanceLog.timestamp <= dt_to)
+        except ValueError:
+            pass
+
+    total = query.count()
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    safe_page = min(page, total_pages)
+    rows = query.order_by(SurveillanceLog.timestamp.desc()).offset((safe_page - 1) * page_size).limit(page_size).all()
+
+    return {
+        "items": [
+            {
+                "log_id": r.log_id,
+                "user_id": r.user_id,
+                "full_name": r.user.full_name if r.user else "Unknown",
+                "email": r.user.email if r.user else "",
+                "device_id": r.device_id,
+                "device_name": r.device.device_name if r.device else r.device_id,
+                "recognition_status": r.recognition_status,
+                "confidence_score": r.confidence_score,
+                "matched_template": r.matched_template,
+                "face_count": r.face_count,
                 "has_image": bool(r.image_path and not str(r.image_path).startswith("/") and ":" not in str(r.image_path)),
                 "timestamp": r.timestamp.isoformat() if r.timestamp else None,
             }

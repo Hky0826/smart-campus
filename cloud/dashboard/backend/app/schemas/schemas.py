@@ -25,6 +25,14 @@ class StaffTypeEnum(str, Enum):
     FACILITIES = "FACILITIES"
     OTHER = "OTHER"
 
+class StudyLevelEnum(str, Enum):
+    FOUNDATION = "FOUNDATION"
+    DIPLOMA = "DIPLOMA"
+    DEGREE = "DEGREE"
+    MASTER = "MASTER"
+    PHD = "PHD"
+    OTHER = "OTHER"
+
 class AdminTypeEnum(str, Enum):
     SUPER_ADMIN = "SUPER_ADMIN"
     SYSTEM_ADMIN = "SYSTEM_ADMIN"
@@ -182,6 +190,7 @@ class RoleCreate(RoleBase):
 
 class RoleResponse(RoleBase):
     role_id: int
+    is_system: bool = False
     created_at: datetime.datetime
 
 class UserImageResponse(BaseSchema):
@@ -224,6 +233,7 @@ class StudentBase(BaseSchema):
     faculty: Optional[str] = None
     programme_id: Optional[str] = None
     faculty_id: Optional[str] = None
+    study_level: Optional[str] = None
     intake: int
     enrollment_status: EnrollmentStatusEnum = EnrollmentStatusEnum.ACTIVE
     enrolled_since: datetime.date
@@ -243,7 +253,7 @@ class StaffBase(BaseSchema):
     department: Optional[str] = None
     department_id: Optional[str] = None
     position: str
-    staff_type: StaffTypeEnum
+    staff_type: StaffTypeEnum = StaffTypeEnum.ADMINISTRATIVE
     office_node_id: Optional[int] = None
 
 class VisitorBase(BaseSchema):
@@ -609,27 +619,59 @@ class AccessGroupUserSummary(BaseSchema):
     email: str
     is_active: bool = True
 
+class AccessGroupRule(BaseModel):
+    role_name: Optional[str] = None
+    faculty_id: Optional[str] = None
+    programme_id: Optional[str] = None
+    study_level: Optional[StudyLevelEnum] = None
+    intake: Optional[int] = Field(default=None, ge=100000, le=999999)
+    course_id: Optional[int] = None
+    semester: Optional[int] = Field(default=None, ge=100000, le=999999)
+    department_id: Optional[str] = None
+    staff_type: Optional[StaffTypeEnum] = None
+    position_contains: Optional[str] = Field(default=None, max_length=100)
+
 class AccessGroupCreate(BaseModel):
     group_name: str = Field(..., min_length=1, max_length=100)
     description: Optional[str] = None
     role_ids: List[int] = Field(default_factory=list)
     user_ids: List[int] = Field(default_factory=list)
+    membership_rules: List[AccessGroupRule] = Field(default_factory=list)
 
 class AccessGroupUpdate(BaseModel):
     group_name: Optional[str] = Field(None, min_length=1, max_length=100)
     description: Optional[str] = None
     role_ids: Optional[List[int]] = None
     user_ids: Optional[List[int]] = None
+    membership_rules: Optional[List[AccessGroupRule]] = None
 
 class AccessGroupResponse(BaseSchema):
     group_id: int
     group_name: str
     description: Optional[str] = None
     created_at: Optional[datetime.datetime] = None
+    updated_at: Optional[datetime.datetime] = None
     roles: List[RoleResponse] = Field(default_factory=list)
     users: List[AccessGroupUserSummary] = Field(default_factory=list)
+    membership_rules: List[AccessGroupRule] = Field(default_factory=list)
+    rule_summaries: List[str] = Field(default_factory=list)
+    dynamic_user_count: int = 0
+    effective_user_count: int = 0
     node_count: int = 0
     device_count: int = 0
+
+class AccessGroupPreviewRequest(BaseModel):
+    role_ids: List[int] = Field(default_factory=list)
+    user_ids: List[int] = Field(default_factory=list)
+    membership_rules: List[AccessGroupRule] = Field(default_factory=list)
+
+class AccessGroupPreviewResponse(BaseModel):
+    total_matched: int
+    role_matched_count: int
+    dynamic_matched_count: int
+    static_user_count: int
+    rule_summaries: List[str] = Field(default_factory=list)
+    sample_users: List[AccessGroupUserSummary] = Field(default_factory=list)
 
 class EdgeRBACBase(BaseSchema):
     edge_id: int
@@ -820,6 +862,7 @@ class NotificationCreate(NotificationBase):
 class NotificationResponse(NotificationBase):
     notification_id: int
     sent_at: Optional[datetime.datetime] = None
+    attempt_count: int = 0
 
 # ==========================================
 # Category 5: Structural & Org Schemas
@@ -858,6 +901,7 @@ class ProgrammeBase(BaseSchema):
     programme_id: str
     programme_name: str
     faculty_id: str
+    study_level: StudyLevelEnum = StudyLevelEnum.DEGREE
     hop_id: str
 
 class ProgrammeCreate(ProgrammeBase):
@@ -866,6 +910,7 @@ class ProgrammeCreate(ProgrammeBase):
 class ProgrammeUpdate(BaseSchema):
     programme_name: Optional[str] = None
     faculty_id: Optional[str] = None
+    study_level: Optional[StudyLevelEnum] = None
     hop_id: Optional[str] = None
 
 class ProgrammeResponse(ProgrammeBase):

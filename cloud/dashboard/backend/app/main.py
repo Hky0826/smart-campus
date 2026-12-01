@@ -79,6 +79,7 @@ def load_vector_store():
         ensure_kiosk_session_table,
         ensure_access_group_tables,
         ensure_biometric_consent_table,
+        ensure_iam_governance_columns,
     )
     from RagChatbot.retrieval.vector_store import vector_store
     with SessionLocal() as db:
@@ -87,6 +88,7 @@ def load_vector_store():
         ensure_kiosk_session_table(db)
         ensure_access_group_tables(db)
         ensure_biometric_consent_table(db)
+        ensure_iam_governance_columns(db)
         vector_store.load_from_db(db)
 
 # CORS Middleware Configuration

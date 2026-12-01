@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Calendar, Camera, Search, X } from 'lucide-react';
+import { Activity, Calendar, Camera, Eye, Search, X } from 'lucide-react';
 import { cloudApi, formatDateTime } from '../lib/cloudApi';
 import { DataTable } from '../components/ui/DataTable';
 import { StatusBadge } from '../components/ui/StatusBadge';
@@ -42,6 +42,7 @@ export function AccessLogsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
 
+  const activeTab = searchParams.get('tab') === 'surveillance' ? 'surveillance' : 'auth';
   const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10));
   const pageSize = [10, 25, 50, 100].includes(parseInt(searchParams.get('page_size') || '25', 10))
     ? parseInt(searchParams.get('page_size') || '25', 10)
@@ -69,6 +70,13 @@ export function AccessLogsPage() {
       },
       { replace: true }
     );
+  };
+
+  const switchTab = (nextTab) => {
+    setSearchInput('');
+    const next = new URLSearchParams({ page: '1', page_size: String(pageSize) });
+    if (nextTab === 'surveillance') next.set('tab', 'surveillance');
+    setSearchParams(next, { replace: true });
   };
 
   useEffect(() => {
@@ -99,27 +107,47 @@ export function AccessLogsPage() {
   });
 
   const { data, isLoading, isFetching, isError, error } = useQuery({
-    queryKey: ['auth-logs-paginated', page, pageSize, qParam, status, roleId, dateFrom, dateTo],
+    queryKey: [
+      activeTab === 'surveillance' ? 'surveillance-logs-paginated' : 'auth-logs-paginated',
+      page,
+      pageSize,
+      qParam,
+      status,
+      roleId,
+      dateFrom,
+      dateTo,
+    ],
     queryFn: () =>
-      cloudApi.get('/api/infra/auth-logs/paginated', {
-        page,
-        page_size: pageSize,
-        q: qParam,
-        status,
-        role_id: roleId || undefined,
-        date_from: dateFrom,
-        date_to: dateTo,
-      }),
+      activeTab === 'surveillance'
+        ? cloudApi.get('/api/infra/surveillance-logs/paginated', {
+            page,
+            page_size: pageSize,
+            q: qParam,
+            status,
+            date_from: dateFrom,
+            date_to: dateTo,
+          })
+        : cloudApi.get('/api/infra/auth-logs/paginated', {
+            page,
+            page_size: pageSize,
+            q: qParam,
+            status,
+            role_id: roleId || undefined,
+            date_from: dateFrom,
+            date_to: dateTo,
+          }),
   });
 
   const hasActiveFilters = Boolean(qParam || status !== 'ALL' || roleId || dateFrom || dateTo || datePreset !== 'ALL');
 
   const handleClearFilters = () => {
     setSearchInput('');
-    setSearchParams({ page: '1', page_size: String(pageSize) }, { replace: true });
+    const next = { page: '1', page_size: String(pageSize) };
+    if (activeTab === 'surveillance') next.tab = 'surveillance';
+    setSearchParams(next, { replace: true });
   };
 
-  const columns = useMemo(
+  const authColumns = useMemo(
     () => [
       {
         id: 'time',
@@ -213,7 +241,98 @@ export function AccessLogsPage() {
           return (
             <button
               type="button"
-              onClick={() => setSelectedSnapshot(r)}
+              onClick={() => setSelectedSnapshot({ ...r, kind: 'auth' })}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30 hover:bg-indigo-100 dark:hover:bg-indigo-500/25"
+            >
+              <Camera className="w-3.5 h-3.5" /> View
+            </button>
+          );
+        },
+      },
+    ],
+    [navigate]
+  );
+
+  const surveillanceColumns = useMemo(
+    () => [
+      {
+        id: 'time',
+        header: 'Timestamp (MYT)',
+        cell: ({ row }) => (
+          <span className="text-xs font-mono text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+            {formatDateTime(row.original.timestamp)}
+          </span>
+        ),
+      },
+      {
+        id: 'subject',
+        header: 'Subject',
+        cell: ({ row }) => {
+          const r = row.original;
+          return (
+            <div>
+              <button
+                type="button"
+                onClick={() => r.user_id && navigate(`/dashboard/users/${r.user_id}`)}
+                className="font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 text-left"
+              >
+                {r.full_name}
+              </button>
+              {r.email && <div className="text-xs font-mono text-slate-500">{r.email}</div>}
+            </div>
+          );
+        },
+      },
+      {
+        id: 'device',
+        header: 'Camera / Device',
+        cell: ({ row }) => (
+          <button
+            type="button"
+            onClick={() => navigate(`/dashboard/devices/${row.original.device_id}`)}
+            className="text-sm font-semibold text-slate-800 dark:text-slate-200 hover:text-indigo-600"
+          >
+            {row.original.device_name}
+          </button>
+        ),
+      },
+      {
+        id: 'status',
+        header: 'Recognition',
+        cell: ({ row }) => (
+          <StatusBadge variant={row.original.recognition_status === 'RECOGNIZED' ? 'success' : 'warning'} dot>
+            {row.original.recognition_status}
+          </StatusBadge>
+        ),
+      },
+      {
+        id: 'match',
+        header: 'Confidence / Template',
+        cell: ({ row }) => (
+          <div className="text-xs">
+            {row.original.confidence_score != null && (
+              <span className="font-mono font-semibold text-slate-700 dark:text-slate-300 mr-2">
+                {(row.original.confidence_score * 100).toFixed(1)}%
+              </span>
+            )}
+            <span className="text-slate-500">
+              {row.original.matched_template || '—'} · {row.original.face_count} face(s)
+            </span>
+          </div>
+        ),
+      },
+      {
+        id: 'snapshot',
+        header: 'Snapshot',
+        meta: { align: 'right', stopClick: true },
+        cell: ({ row }) => {
+          if (!row.original.has_image) {
+            return <span className="text-xs text-slate-400">—</span>;
+          }
+          return (
+            <button
+              type="button"
+              onClick={() => setSelectedSnapshot({ ...row.original, kind: 'surveillance' })}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30 hover:bg-indigo-100 dark:hover:bg-indigo-500/25"
             >
               <Camera className="w-3.5 h-3.5" /> View
@@ -227,11 +346,34 @@ export function AccessLogsPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between gap-3">
-        <h1 className="text-2xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight">Access Logs</h1>
-        {isFetching && !isLoading && (
-          <span className="text-xs font-semibold text-indigo-500 animate-pulse">Updating...</span>
-        )}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <h1 className="text-2xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight">Access & Surveillance Logs</h1>
+          {isFetching && !isLoading && (
+            <span className="text-xs font-semibold text-indigo-500 animate-pulse">Updating...</span>
+          )}
+        </div>
+
+        <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => switchTab('auth')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+              activeTab === 'auth' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" /> Door Auth Logs
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab('surveillance')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+              activeTab === 'surveillance' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            <Eye className="w-3.5 h-3.5" /> Surveillance Logs
+          </button>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5">
@@ -246,32 +388,44 @@ export function AccessLogsPage() {
                 updateParams({ q: searchInput.trim() });
               }
             }}
-            placeholder="Search user name, email, device, room, reason..."
+            placeholder={activeTab === 'surveillance' ? 'Search user, camera, template...' : 'Search user name, email, device, room, reason...'}
             className="w-full pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm"
           />
         </div>
-        <select
-          value={roleId}
-          onChange={(e) => updateParams({ role_id: e.target.value })}
-          aria-label="Filter by role"
-          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
-        >
-          <option value="">All Roles</option>
-          {roles.map((r) => (
-            <option key={r.role_id} value={String(r.role_id)}>
-              {r.role_name}
-            </option>
-          ))}
-        </select>
+        {activeTab === 'auth' && (
+          <select
+            value={roleId}
+            onChange={(e) => updateParams({ role_id: e.target.value })}
+            aria-label="Filter by role"
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
+          >
+            <option value="">All Roles</option>
+            {roles.map((r) => (
+              <option key={r.role_id} value={String(r.role_id)}>
+                {r.role_name}
+              </option>
+            ))}
+          </select>
+        )}
         <select
           value={status}
           onChange={(e) => updateParams({ status: e.target.value })}
           className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
         >
-          <option value="ALL">All Decisions</option>
-          <option value="SUCCESS">SUCCESS</option>
-          <option value="FAILED">FAILED</option>
-          <option value="SPOOFING">SPOOFING</option>
+          {activeTab === 'surveillance' ? (
+            <>
+              <option value="ALL">All Recognition</option>
+              <option value="RECOGNIZED">RECOGNIZED</option>
+              <option value="UNKNOWN">UNKNOWN</option>
+            </>
+          ) : (
+            <>
+              <option value="ALL">All Decisions</option>
+              <option value="SUCCESS">SUCCESS</option>
+              <option value="FAILED">FAILED</option>
+              <option value="SPOOFING">SPOOFING</option>
+            </>
+          )}
         </select>
         <div className="inline-flex items-center gap-1.5">
           <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -326,12 +480,12 @@ export function AccessLogsPage() {
 
       {isError && (
         <div className="p-3.5 rounded-2xl bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/30 text-xs font-semibold text-red-700 dark:text-red-300">
-          Failed to load access logs: {error?.message || 'Unknown error'}
+          Failed to load logs: {error?.message || 'Unknown error'}
         </div>
       )}
 
       <DataTable
-        columns={columns}
+        columns={activeTab === 'surveillance' ? surveillanceColumns : authColumns}
         data={data?.items ?? []}
         loading={isLoading || isFetching}
         total={data?.total ?? 0}
@@ -359,7 +513,8 @@ export function AccessLogsPage() {
                   </h3>
                   <StatusBadge
                     variant={
-                      selectedSnapshot.auth_status === 'SUCCESS'
+                      (selectedSnapshot.auth_status || selectedSnapshot.recognition_status) === 'SUCCESS' ||
+                      selectedSnapshot.recognition_status === 'RECOGNIZED'
                         ? 'success'
                         : selectedSnapshot.auth_status === 'SPOOFING'
                           ? 'danger'
@@ -367,7 +522,7 @@ export function AccessLogsPage() {
                     }
                     dot
                   >
-                    {selectedSnapshot.auth_status}
+                    {selectedSnapshot.auth_status || selectedSnapshot.recognition_status}
                   </StatusBadge>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
@@ -386,7 +541,11 @@ export function AccessLogsPage() {
 
             <div className="rounded-xl overflow-hidden bg-slate-950 border border-slate-800 flex items-center justify-center min-h-[240px]">
               <img
-                src={`/api/infra/auth-logs/${selectedSnapshot.log_id}/image`}
+                src={
+                  selectedSnapshot.kind === 'surveillance'
+                    ? `/api/infra/surveillance-logs/${selectedSnapshot.log_id}/image`
+                    : `/api/infra/auth-logs/${selectedSnapshot.log_id}/image`
+                }
                 alt={`Captured snapshot for log #${selectedSnapshot.log_id}`}
                 className="max-h-[420px] w-auto object-contain"
               />
@@ -398,6 +557,7 @@ export function AccessLogsPage() {
                   ? `Confidence: ${(selectedSnapshot.confidence_score * 100).toFixed(1)}%`
                   : ''}
                 {selectedSnapshot.reason ? ` · ${selectedSnapshot.reason}` : ''}
+                {selectedSnapshot.matched_template ? ` · Template: ${selectedSnapshot.matched_template}` : ''}
               </span>
               <button
                 type="button"

@@ -55,10 +55,12 @@ def seed_data():
         for r in roles_data:
             role = db.query(Role).filter_by(role_name=r["role_name"]).first()
             if not role:
-                role = Role(role_name=r["role_name"], description=r["description"])
+                role = Role(role_name=r["role_name"], description=r["description"], is_system=True)
                 db.add(role)
                 db.flush() # Forces ID generation within current block
                 print(f"Seeded role: {r['role_name']}")
+            else:
+                role.is_system = True
             roles_map[r["role_name"]] = role
             
         db.commit()
@@ -157,6 +159,7 @@ def seed_data():
                 programme_id="PRG-CS",
                 programme_name="Computer Science",
                 faculty_id="FAC-FCI",
+                study_level="DEGREE",
                 hop_id="STF-00001"
             )
             db.add(prog)
@@ -465,6 +468,119 @@ def ensure_biometric_consent_table(db=None) -> None:
         Base.metadata.create_all(bind=bind, tables=[BiometricConsentRecord.__table__])
     except Exception as exc:
         print(f"Note: biometric_consent_records table check: {exc}")
+
+
+def _existing_columns(db, table_name: str) -> set[str]:
+    bind = db.get_bind()
+    dialect = bind.dialect.name
+    if dialect == "sqlite":
+        rows = db.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+        return {row[1] for row in rows}
+    rows = db.execute(
+        text(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :tbl"
+        ),
+        {"tbl": table_name},
+    ).fetchall()
+    return {row[0] for row in rows}
+
+
+def _infer_study_level(programme_name: str | None) -> str:
+    name = (programme_name or "").upper()
+    if "PHD" in name or "DOCTOR" in name:
+        return "PHD"
+    if "MASTER" in name or "MSC" in name or "MBA" in name or "M.SC" in name:
+        return "MASTER"
+    if "DIPLOMA" in name:
+        return "DIPLOMA"
+    if "FOUNDATION" in name:
+        return "FOUNDATION"
+    return "DEGREE"
+
+
+def ensure_iam_governance_columns(db) -> None:
+    """Idempotently add production IAM governance, attribute, and dynamic rule columns."""
+    bind = db.get_bind()
+    dialect = bind.dialect.name
+    changed = False
+
+    # 1. roles.is_system
+    role_cols = _existing_columns(db, "roles")
+    if "is_system" not in role_cols:
+        db.execute(text("ALTER TABLE roles ADD COLUMN is_system BOOLEAN NOT NULL DEFAULT 0"))
+        changed = True
+    db.execute(
+        text(
+            "UPDATE roles SET is_system = 1 "
+            "WHERE UPPER(role_name) IN ('ADMIN', 'STAFF', 'LECTURER', 'STUDENT', 'VISITOR')"
+        )
+    )
+    changed = True
+
+    # 2. programmes.study_level
+    prog_cols = _existing_columns(db, "programmes")
+    study_level_added = False
+    if "study_level" not in prog_cols:
+        db.execute(text("ALTER TABLE programmes ADD COLUMN study_level VARCHAR(32) NOT NULL DEFAULT 'DEGREE'"))
+        study_level_added = True
+        changed = True
+    if study_level_added:
+        for row in db.execute(text("SELECT programme_id, programme_name FROM programmes")).fetchall():
+            inferred = _infer_study_level(row[1])
+            db.execute(
+                text("UPDATE programmes SET study_level = :lvl WHERE programme_id = :pid"),
+                {"lvl": inferred, "pid": row[0]},
+            )
+    else:
+        for row in db.execute(
+            text("SELECT programme_id, programme_name FROM programmes WHERE study_level IS NULL OR study_level = ''")
+        ).fetchall():
+            inferred = _infer_study_level(row[1])
+            db.execute(
+                text("UPDATE programmes SET study_level = :lvl WHERE programme_id = :pid"),
+                {"lvl": inferred, "pid": row[0]},
+            )
+            changed = True
+
+    # 3. staff.staff_type
+    staff_cols = _existing_columns(db, "staff")
+    if "staff_type" not in staff_cols:
+        db.execute(text("ALTER TABLE staff ADD COLUMN staff_type VARCHAR(32) NOT NULL DEFAULT 'ADMINISTRATIVE'"))
+        changed = True
+
+    # 4. access_groups.membership_rules & updated_at
+    ag_cols = _existing_columns(db, "access_groups")
+    if "membership_rules" not in ag_cols:
+        rules_type = "TEXT NULL" if dialect == "sqlite" else "JSON NULL"
+        db.execute(text(f"ALTER TABLE access_groups ADD COLUMN membership_rules {rules_type}"))
+        changed = True
+    if "updated_at" not in ag_cols:
+        db.execute(text("ALTER TABLE access_groups ADD COLUMN updated_at DATETIME NULL"))
+        changed = True
+
+    # 5. MySQL FK-safe unique-index drop for acting heads (departments.manager_id, faculties.dean_id, programmes.hop_id)
+    if dialect != "sqlite":
+        for tbl, col in (("departments", "manager_id"), ("faculties", "dean_id"), ("programmes", "hop_id")):
+            stats = db.execute(
+                text(
+                    "SELECT INDEX_NAME, NON_UNIQUE FROM information_schema.STATISTICS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :tbl AND COLUMN_NAME = :col"
+                ),
+                {"tbl": tbl, "col": col},
+            ).fetchall()
+            unique_indexes = [row[0] for row in stats if int(row[1]) == 0 and row[0] != "PRIMARY"]
+            has_non_unique = any(int(row[1]) == 1 for row in stats)
+            if unique_indexes:
+                if not has_non_unique:
+                    idx_name = f"ix_{tbl}_{col}"
+                    db.execute(text(f"CREATE INDEX `{idx_name}` ON `{tbl}` (`{col}`)"))
+                for uidx in unique_indexes:
+                    db.execute(text(f"ALTER TABLE `{tbl}` DROP INDEX `{uidx}`"))
+                changed = True
+
+    if changed:
+        db.commit()
 
 
 def main():

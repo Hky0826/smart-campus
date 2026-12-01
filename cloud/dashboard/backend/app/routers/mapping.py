@@ -183,10 +183,8 @@ def get_global_nodes(
         .all()
     )
     node_ids = [n.node_id for n in rows]
-    roles_map: dict[int, list[int]] = {}
-    if node_ids:
-        for nr in db.query(NodeRBAC).filter(NodeRBAC.node_id.in_(node_ids)).all():
-            roles_map.setdefault(nr.node_id, []).append(nr.role_id)
+    from app.services.rbac_resolver import resolve_node_effective_roles
+    roles_map: dict[int, list[int]] = resolve_node_effective_roles(db, node_ids) if node_ids else {}
 
     return [
         {
@@ -1031,10 +1029,8 @@ def kiosk_global_nodes(
         .all()
     )
     node_ids = [n.node_id for n in rows]
-    roles_map: dict[int, list[int]] = {}
-    if node_ids:
-        for nr in db.query(NodeRBAC).filter(NodeRBAC.node_id.in_(node_ids)).all():
-            roles_map.setdefault(nr.node_id, []).append(nr.role_id)
+    from app.services.rbac_resolver import resolve_node_effective_roles
+    roles_map: dict[int, list[int]] = resolve_node_effective_roles(db, node_ids) if node_ids else {}
 
     filtered = []
     for n in rows:

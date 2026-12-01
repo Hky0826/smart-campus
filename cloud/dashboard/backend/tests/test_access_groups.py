@@ -13,18 +13,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.models.models import (
     Base,
     Building,
+    Course,
+    CourseEnrollment,
+    Department,
     Device,
     Edge,
+    Faculty,
     Floorplan,
+    Lecturer,
     Node,
+    Notification,
+    Programme,
     Role,
+    Staff,
+    Student,
+    SurveillanceLog,
     User,
     UserFaceEmbedding,
+    Visitor,
 )
-from app.routers import iam, infrastructure
+from app.db_init import ensure_iam_governance_columns
+from app.routers import academics, iam, infrastructure, mapping, references
 from app.schemas import schemas
 from app.services.mapping.navigation_engine import run_navigation
-from app.services.rbac_resolver import resolve_all_device_policies, resolve_all_node_policies
+from app.services.rbac_resolver import (
+    evaluate_membership_rules,
+    resolve_all_device_policies,
+    resolve_all_node_policies,
+)
 
 
 def _make_session():
@@ -263,3 +279,384 @@ def test_navigation_engine_respects_node_access_group_roles():
 
     route = run_navigation(db, current_location=1, destination_node=2, rbac_role=2)
     assert [n["node_id"] for n in route["path"]] == [1, 2]
+
+
+def test_system_role_immutability_and_governance_migration():
+    db = _make_session()
+    admin = _seed_env(db)
+    r_visitor = Role(role_id=5, role_name="VISITOR", description="Visitor", is_system=False)
+    r_legacy = Role(role_id=6, role_name="LEGACY_CUSTOM", description="Old custom role", is_system=False)
+    db.add_all([r_visitor, r_legacy])
+    db.commit()
+
+    ensure_iam_governance_columns(db)
+    db.expire_all()
+    assert db.query(Role).filter_by(role_name="STUDENT").one().is_system is True
+    assert db.query(Role).filter_by(role_name="VISITOR").one().is_system is True
+    assert db.query(Role).filter_by(role_name="LEGACY_CUSTOM").one().is_system is False
+
+    # POST /roles is disabled (403)
+    with pytest.raises(HTTPException) as exc:
+        iam.create_role(schemas.RoleCreate(role_name="PHD_STUDENT", description="Bad"), db=db, current_admin=admin)
+    assert exc.value.status_code == 403
+
+    bg = BackgroundTasks()
+    # System role rename rejected (400), description update allowed (200)
+    with pytest.raises(HTTPException) as exc_rename:
+        iam.update_role(
+            4,
+            schemas.RoleUpdate(role_name="UNDERGRAD", description="Renamed"),
+            background_tasks=bg,
+            db=db,
+            current_admin=admin,
+        )
+    assert exc_rename.value.status_code == 400
+
+    updated = iam.update_role(
+        4,
+        schemas.RoleUpdate(role_name="STUDENT", description="University Student Affiliation"),
+        background_tasks=bg,
+        db=db,
+        current_admin=admin,
+    )
+    assert updated.description == "University Student Affiliation"
+
+    # System role delete rejected (403) even with 0 users
+    with pytest.raises(HTTPException) as exc_del:
+        iam.delete_role(5, background_tasks=bg, db=db, current_admin=admin)
+    assert exc_del.value.status_code == 403
+
+    # Unused legacy custom role can still be cleaned up
+    res = iam.delete_role(6, background_tasks=bg, db=db, current_admin=admin)
+    assert "deleted" in res["detail"].lower()
+
+
+def _seed_academic_org(db):
+    r_admin = Role(role_id=1, role_name="ADMIN", is_system=True)
+    r_staff = Role(role_id=2, role_name="STAFF", is_system=True)
+    r_lecturer = Role(role_id=3, role_name="LECTURER", is_system=True)
+    r_student = Role(role_id=4, role_name="STUDENT", is_system=True)
+    r_visitor = Role(role_id=5, role_name="VISITOR", is_system=True)
+    db.add_all([r_admin, r_staff, r_lecturer, r_student, r_visitor])
+
+    bldg = Building(building_id=1, building_name="FCI Block")
+    fp = Floorplan(floorplan_id=1, building_id=1, floor_level=1, image_path="/static/uploads/f1.png", scale_ratio=1.0)
+    n_lobby = Node(node_id=1, floorplan_id=1, coord_x=0.0, coord_y=0.0, node_type="ENTRANCE", room_label="Lobby")
+    n_phd = Node(node_id=2, floorplan_id=1, coord_x=10.0, coord_y=0.0, node_type="LABORATORY", room_label="PhD Research Lab")
+    n_sec = Node(node_id=3, floorplan_id=1, coord_x=20.0, coord_y=0.0, node_type="OFFICE", room_label="Security Control")
+    n_course = Node(node_id=4, floorplan_id=1, coord_x=30.0, coord_y=0.0, node_type="LABORATORY", room_label="Robotics Studio")
+    db.add_all([bldg, fp, n_lobby, n_phd, n_sec, n_course])
+    db.flush()
+
+    db.add_all([
+        Device(device_id="DEV-PHD", device_name="PhD Lab Door", node_id=2, device_type="CLASSROOM", is_active=True),
+        Device(device_id="DEV-SEC", device_name="Security Room Door", node_id=3, device_type="OFFICE", is_active=True),
+        Device(device_id="DEV-COURSE", device_name="Robotics Door", node_id=4, device_type="CLASSROOM", is_active=True),
+    ])
+
+    # Acting head STF-00001 can lead multiple faculties/departments/programmes
+    u_head = User(user_id=1, given_name="Chief", family_name="Admin", email="chief@campus.edu", is_active=True)
+    u_head.roles = [r_admin, r_staff]
+    u_sec = User(user_id=2, given_name="Siti", family_name="Security", email="siti@campus.edu", is_active=True)
+    u_sec.roles = [r_staff]
+    u_phd = User(user_id=3, given_name="Aina", family_name="PhD", email="aina@campus.edu", is_active=True)
+    u_phd.roles = [r_student]
+    u_deg = User(user_id=4, given_name="Bob", family_name="Degree", email="bob@campus.edu", is_active=True)
+    u_deg.roles = [r_student]
+    u_vis_ok = User(user_id=5, given_name="Valid", family_name="Visitor", email="vis1@ext.org", is_active=True)
+    u_vis_ok.roles = [r_visitor]
+    u_vis_exp = User(user_id=6, given_name="Expired", family_name="Visitor", email="vis2@ext.org", is_active=True)
+    u_vis_exp.roles = [r_visitor]
+    db.add_all([u_head, u_sec, u_phd, u_deg, u_vis_ok, u_vis_exp])
+    db.flush()
+
+    for uid in (1, 2, 3, 4, 5, 6):
+        db.add(UserFaceEmbedding(user_id=uid, template_name="front", model_name="arcface_r50", embedding=b"\x01" * 16))
+
+    db.add_all([
+        Department(department_id="DEP-IT", department_name="IT Operations", manager_id="STF-00001"),
+        Department(department_id="DEP-SEC", department_name="Campus Security", manager_id="STF-00001"),
+        Faculty(faculty_id="FAC-FCI", faculty_name="Faculty of Computing", dean_id="STF-00001"),
+        Faculty(faculty_id="FAC-BUS", faculty_name="Faculty of Business", dean_id="STF-00001"),
+        Programme(programme_id="PRG-PHD-CS", programme_name="PhD in Computer Science", faculty_id="FAC-FCI", study_level="PHD", hop_id="STF-00001"),
+        Programme(programme_id="PRG-BSC-CS", programme_name="BSc Computer Science", faculty_id="FAC-FCI", study_level="DEGREE", hop_id="STF-00001"),
+    ])
+    db.flush()
+
+    db.add_all([
+        Staff(staff_id="STF-00001", user_id=1, department_id="DEP-IT", position="Director", staff_type="ADMINISTRATIVE"),
+        Staff(staff_id="STF-00002", user_id=2, department_id="DEP-SEC", position="Lead Security Officer", staff_type="SECURITY"),
+        Student(
+            student_id="QIU-202407-000001",
+            user_id=3,
+            programme_id="PRG-PHD-CS",
+            faculty_id="FAC-FCI",
+            intake=202407,
+            enrollment_status="ACTIVE",
+            enrolled_since=datetime.date(2024, 7, 1),
+        ),
+        Student(
+            student_id="QIU-202407-000002",
+            user_id=4,
+            programme_id="PRG-BSC-CS",
+            faculty_id="FAC-FCI",
+            intake=202407,
+            enrollment_status="ACTIVE",
+            enrolled_since=datetime.date(2024, 7, 1),
+        ),
+        Visitor(
+            visitor_id="VIS-000001",
+            user_id=5,
+            id_number="A111",
+            access_start=datetime.datetime.utcnow() - datetime.timedelta(hours=1),
+            access_expiry=datetime.datetime.utcnow() + datetime.timedelta(days=1),
+            registered_by=1,
+        ),
+        Visitor(
+            visitor_id="VIS-000002",
+            user_id=6,
+            id_number="A222",
+            access_start=datetime.datetime.utcnow() - datetime.timedelta(days=2),
+            access_expiry=datetime.datetime.utcnow() - datetime.timedelta(hours=1),
+            registered_by=1,
+        ),
+        Course(course_id=10, course_code="ROB401", course_name="Robotics Lab", credit_hours=3, programme_id="PRG-BSC-CS", course_level="UNDERGRADUATE", is_active=True),
+        CourseEnrollment(student_id="QIU-202407-000002", course_id=10, semester=202607, academic_year="2025/2026", status="ENROLLED"),
+    ])
+    db.commit()
+    return SimpleNamespace(user_id=1)
+
+
+def test_dynamic_membership_rules_lifecycle_revocation_and_edge_sync():
+    from pathlib import Path
+    import sys as _sys
+    _cloud_root = str(Path(__file__).resolve().parents[3])
+    if _cloud_root not in _sys.path:
+        _sys.path.insert(0, _cloud_root)
+    from sync.cloud_to_edge.cloud_sync_service import SQLAlchemyDownstreamHandler
+    _repo_root = str(Path(__file__).resolve().parents[4])
+    if _repo_root not in _sys.path:
+        _sys.path.insert(0, _repo_root)
+    from access_control.facial_recognition.src.access_policy import evaluate_access
+
+    db = _make_session()
+    admin = _seed_academic_org(db)
+    bg = BackgroundTasks()
+
+    # Persisted Staff.staff_type and Student.study_level via Programme
+    assert db.query(Staff).filter_by(staff_id="STF-00002").one().staff_type == "SECURITY"
+    assert db.query(Student).filter_by(student_id="QIU-202407-000001").one().study_level == "PHD"
+
+    # Validation: semester without course_id fails, unknown programme fails
+    with pytest.raises(HTTPException):
+        iam.preview_access_group_rules(
+            schemas.AccessGroupPreviewRequest(membership_rules=[schemas.AccessGroupRule(semester=202607)]),
+            db=db,
+            current_admin=admin,
+        )
+    with pytest.raises(HTTPException):
+        iam.preview_access_group_rules(
+            schemas.AccessGroupPreviewRequest(membership_rules=[schemas.AccessGroupRule(programme_id="PRG-NOPE")]),
+            db=db,
+            current_admin=admin,
+        )
+
+    # Preview PhD + active Visitor (OR-of-AND)
+    preview = iam.preview_access_group_rules(
+        schemas.AccessGroupPreviewRequest(
+            membership_rules=[
+                schemas.AccessGroupRule(role_name="STUDENT", faculty_id="FAC-FCI", study_level=schemas.StudyLevelEnum.PHD),
+                schemas.AccessGroupRule(role_name="VISITOR"),
+            ]
+        ),
+        db=db,
+        current_admin=admin,
+    )
+    assert preview.total_matched == 2
+    assert {u.user_id for u in preview.sample_users} == {3, 5}  # u_vis_exp (6) excluded automatically!
+
+    # Create dynamic groups for PhD Lab, Security Staff, and Course ROB401
+    grp_phd = iam.create_access_group(
+        schemas.AccessGroupCreate(
+            group_name="FCI PhD Researchers",
+            membership_rules=[schemas.AccessGroupRule(role_name="STUDENT", faculty_id="FAC-FCI", study_level=schemas.StudyLevelEnum.PHD)],
+        ),
+        background_tasks=bg,
+        db=db,
+        current_admin=admin,
+    )
+    grp_sec = iam.create_access_group(
+        schemas.AccessGroupCreate(
+            group_name="Campus Security Team",
+            membership_rules=[
+                schemas.AccessGroupRule(
+                    role_name="STAFF",
+                    department_id="DEP-SEC",
+                    staff_type=schemas.StaffTypeEnum.SECURITY,
+                    position_contains="security",
+                )
+            ],
+        ),
+        background_tasks=bg,
+        db=db,
+        current_admin=admin,
+    )
+    grp_course = iam.create_access_group(
+        schemas.AccessGroupCreate(
+            group_name="ROB401 Enrolled Cohort",
+            membership_rules=[schemas.AccessGroupRule(course_id=10, semester=202607)],
+        ),
+        background_tasks=bg,
+        db=db,
+        current_admin=admin,
+    )
+    assert grp_phd.dynamic_user_count == 1
+    assert grp_sec.dynamic_user_count == 1
+    assert grp_course.dynamic_user_count == 1
+
+    # Assign groups to nodes
+    infrastructure.toggle_rbac_matrix_group(
+        infrastructure.RbacMatrixToggleGroupRequest(target_type="node", target_id="2", group_id=grp_phd.group_id, allowed=True),
+        background_tasks=bg, db=db, current_admin=admin,
+    )
+    infrastructure.toggle_rbac_matrix_group(
+        infrastructure.RbacMatrixToggleGroupRequest(target_type="node", target_id="3", group_id=grp_sec.group_id, allowed=True),
+        background_tasks=bg, db=db, current_admin=admin,
+    )
+    infrastructure.toggle_rbac_matrix_group(
+        infrastructure.RbacMatrixToggleGroupRequest(target_type="node", target_id="4", group_id=grp_course.group_id, allowed=True),
+        background_tasks=bg, db=db, current_admin=admin,
+    )
+
+    # Check effective access & audit reason for PhD student Aina (user 3)
+    aina_eff = iam.get_user_effective_access(3, db=db, current_admin=admin)
+    aina_doors = {d["device_id"]: d for d in aina_eff["doors"]}
+    assert aina_doors["DEV-PHD"]["can_unlock"] is True
+    assert "dynamic rule match" in aina_doors["DEV-PHD"]["reason"]
+    assert aina_doors["DEV-COURSE"]["can_unlock"] is False
+
+    # Check Kiosk global nodes honors AccessGroup roles
+    grp_staff_group = iam.create_access_group(
+        schemas.AccessGroupCreate(group_name="Staff Lounge Group", role_ids=[2], user_ids=[]),
+        background_tasks=bg,
+        db=db,
+        current_admin=admin,
+    )
+    infrastructure.toggle_rbac_matrix_group(
+        infrastructure.RbacMatrixToggleGroupRequest(target_type="node", target_id="3", group_id=grp_staff_group.group_id, allowed=True),
+        background_tasks=bg,
+        db=db,
+        current_admin=admin,
+    )
+    kiosk_staff = mapping.kiosk_global_nodes(role="STAFF", db=db, _=None)
+    kiosk_visitor = mapping.kiosk_global_nodes(role="VISITOR", db=db, _=None)
+    assert any(n["node_id"] == 3 for n in kiosk_staff) is True
+    assert any(n["node_id"] == 3 for n in kiosk_visitor) is False
+
+    # Check cloud-to-edge sync payload includes dynamic user_id=3 on node 2 and edge evaluate_access allows
+    sync_payload = SQLAlchemyDownstreamHandler().get_delta_updates(db, None)
+    node2_users = [x.user_id for x in sync_payload["node_user_access"] if x.node_id == 2]
+    assert node2_users == [3]
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    decision = evaluate_access(
+        user_id=3,
+        is_active=True,
+        user_role_ids=[4],
+        allowed_role_ids=[],
+        allowed_user_ids=node2_users,
+        node_id=2,
+        policy_version=sync_payload["policy_version"],
+        policy_synced_at=now_utc,
+        now=now_utc,
+    )
+    assert decision.allowed is True
+
+    # Lifecycle revocation 1: Graduate Aina -> immediately removed from PhD lab & edge sync!
+    iam.update_student(
+        "QIU-202407-000001",
+        schemas.StudentUpdate(enrollment_status=schemas.EnrollmentStatusEnum.GRADUATED),
+        background_tasks=bg,
+        db=db,
+        current_admin=admin,
+    )
+    sync_after_grad = SQLAlchemyDownstreamHandler().get_delta_updates(db, None)
+    node2_users_after = [x.user_id for x in sync_after_grad["node_user_access"] if x.node_id == 2]
+    assert node2_users_after == []
+    denied = evaluate_access(
+        user_id=3,
+        is_active=True,
+        user_role_ids=[4],
+        allowed_role_ids=[],
+        allowed_user_ids=node2_users_after,
+        node_id=2,
+        policy_version=sync_after_grad["policy_version"],
+        policy_synced_at=now_utc,
+        now=now_utc,
+    )
+    assert denied.allowed is False
+
+    # Lifecycle revocation 2: Withdraw Bob from ROB401 -> immediately removed from node 4!
+    enr = db.query(CourseEnrollment).filter_by(student_id="QIU-202407-000002", course_id=10).one()
+    academics.update_enrollment(
+        enr.enrollment_id,
+        schemas.CourseEnrollmentUpdate(status=schemas.EnrollmentStatusAcademicEnum.WITHDRAWN),
+        background_tasks=bg,
+        db=db,
+        current_admin=admin,
+    )
+    assert 4 not in resolve_all_node_policies(db)[4]["effective_user_ids"]
+
+    # Lifecycle revocation 3: Reassign Siti's staff_type -> immediately removed from Security Control!
+    iam.update_staff(
+        "STF-00002",
+        schemas.StaffUpdate(staff_type=schemas.StaffTypeEnum.ADMINISTRATIVE),
+        background_tasks=bg,
+        db=db,
+        current_admin=admin,
+    )
+    assert 2 not in resolve_all_node_policies(db)[3]["effective_user_ids"]
+
+    # RBAC matrix exposes rule_summaries & dynamic_user_count
+    matrix = infrastructure.get_rbac_matrix(db=db, current_admin=admin)
+    assert any("rule_summaries" in g and "dynamic_user_count" in g for g in matrix["groups"])
+
+
+def test_surveillance_logs_pagination_and_notification_retry_delete():
+    db = _make_session()
+    admin = _seed_academic_org(db)
+
+    db.add_all([
+        SurveillanceLog(sync_key="s1", user_id=2, device_id="DEV-SEC", recognition_status="RECOGNIZED", confidence_score=0.88, matched_template="front"),
+        SurveillanceLog(sync_key="s2", user_id=None, device_id="DEV-SEC", recognition_status="UNKNOWN", confidence_score=0.22, matched_template=None),
+    ])
+    notif = Notification(
+        recipient_user_id=2,
+        event_type="APPOINTMENT_REMINDER",
+        title="Meeting Reminder",
+        body="Room 101",
+        status="FAILED",
+        attempt_count=1,
+        delivery_error="Previous timeout",
+    )
+    db.add(notif)
+    db.commit()
+
+    page_unknown = infrastructure.list_surveillance_logs_paginated(
+        page=1, page_size=10, q="unknown", recognition_status="ALL", device_id=None, date_from=None, date_to=None, db=db, current_admin=admin
+    )
+    assert page_unknown["total"] == 1
+    assert page_unknown["items"][0]["recognition_status"] == "UNKNOWN"
+
+    page_rec = infrastructure.list_surveillance_logs_paginated(
+        page=1, page_size=10, q="Siti", recognition_status="RECOGNIZED", device_id="DEV-SEC", date_from=None, date_to=None, db=db, current_admin=admin
+    )
+    assert page_rec["total"] == 1
+    assert page_rec["items"][0]["full_name"] == "Siti Security"
+
+    retried = academics.retry_notification(notif.notification_id, db=db, current_admin=admin)
+    assert retried.attempt_count == 2
+    assert retried.status in {"QUEUED", "RETRYING"}
+
+    del_res = academics.delete_notification(notif.notification_id, db=db, current_admin=admin)
+    assert "deleted" in del_res["detail"].lower()
+

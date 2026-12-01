@@ -21,6 +21,7 @@ import { ChatbotLogsPage } from './pages/ChatbotLogsPage';
 import { SpeechConfigPage } from './pages/SpeechConfigPage';
 import { AcademicsPage } from './pages/AcademicsPage';
 import { AppointmentsPage } from './pages/AppointmentsPage';
+import { AuditTrailPage } from './pages/AuditTrailPage';
 import { SelfEnrollPortalPage } from './pages/SelfEnrollPortalPage';
 
 const CampusMapPage = lazy(() => import('./pages/CampusMapPage'));
@@ -80,6 +81,7 @@ function AuthenticatedRoutes() {
         <Route path="rbac-matrix" element={<RoleGuard moduleName="infra"><RbacMatrixPage /></RoleGuard>} />
         <Route path="access-logs" element={<RoleGuard moduleName="infra"><AccessLogsPage /></RoleGuard>} />
         <Route path="sessions" element={<RoleGuard moduleName="infra"><SessionsPage /></RoleGuard>} />
+        <Route path="audit-trail" element={<RoleGuard moduleName="infra"><AuditTrailPage /></RoleGuard>} />
 
         <Route path="infra/devices" element={<Navigate to="/dashboard/devices" replace />} />
         <Route path="infra/auth-logs" element={<Navigate to="/dashboard/access-logs" replace />} />

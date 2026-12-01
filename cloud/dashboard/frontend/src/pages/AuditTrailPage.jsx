@@ -128,9 +128,12 @@ export function AuditTrailPage() {
           <option value="ALL">All Target Types</option>
           <option value="user">user</option>
           <option value="role">role</option>
+          <option value="access_group">access_group</option>
           <option value="admin">admin</option>
           <option value="device">device</option>
           <option value="node">node</option>
+          <option value="programme">programme</option>
+          <option value="academics">academics</option>
           <option value="jwt_session">jwt_session</option>
         </select>
       </div>

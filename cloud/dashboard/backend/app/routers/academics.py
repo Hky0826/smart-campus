@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+import os
+import sys
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 from typing import List, Optional
@@ -10,6 +12,17 @@ from app.models.models import Course, CourseEnrollment, Timetable, Appointment, 
 from app.services.notification_broker import build_notification, Broker
 from app.schemas import schemas
 from app.routers.iam import resolve_faculty, resolve_programme
+
+try:
+    _cloud_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+    if _cloud_root not in sys.path:
+        sys.path.insert(0, _cloud_root)
+    from sync.cloud_to_edge.cloud_sync_service import push_sync_to_all_edges
+except Exception:
+    try:
+        from cloud_sync_service import push_sync_to_all_edges
+    except Exception:
+        push_sync_to_all_edges = None
 
 router = APIRouter(prefix="/academics", tags=["Academic & Scheduling Operations"])
 
@@ -110,7 +123,7 @@ def list_enrollments(db: Session = Depends(get_db), current_admin=Depends(verify
     return db.query(CourseEnrollment).all()
 
 @router.post("/enrollments", response_model=schemas.CourseEnrollmentResponse)
-def enroll_student(enroll_in: schemas.CourseEnrollmentCreate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def enroll_student(enroll_in: schemas.CourseEnrollmentCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     # Verify student exists
     student = db.query(Student).filter_by(student_id=enroll_in.student_id).first()
     if not student:
@@ -143,19 +156,23 @@ def enroll_student(enroll_in: schemas.CourseEnrollmentCreate, db: Session = Depe
     db.add(enrollment)
     db.commit()
     db.refresh(enrollment)
+    if push_sync_to_all_edges:
+        background_tasks.add_task(push_sync_to_all_edges)
     return enrollment
 
 @router.delete("/enrollments/{enrollment_id}")
-def delete_enrollment(enrollment_id: int, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def delete_enrollment(enrollment_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     enrollment = db.query(CourseEnrollment).filter_by(enrollment_id=enrollment_id).first()
     if not enrollment:
         raise HTTPException(status_code=404, detail="Enrollment not found")
     db.delete(enrollment)
     db.commit()
+    if push_sync_to_all_edges:
+        background_tasks.add_task(push_sync_to_all_edges)
     return {"detail": "Enrollment deleted successfully"}
 
 @router.put("/enrollments/{enrollment_id}", response_model=schemas.CourseEnrollmentResponse)
-def update_enrollment(enrollment_id: int, enroll_in: schemas.CourseEnrollmentUpdate, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
+def update_enrollment(enrollment_id: int, enroll_in: schemas.CourseEnrollmentUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
     enrollment = db.query(CourseEnrollment).filter_by(enrollment_id=enrollment_id).first()
     if not enrollment:
         raise HTTPException(status_code=404, detail="Enrollment not found")
@@ -191,6 +208,8 @@ def update_enrollment(enrollment_id: int, enroll_in: schemas.CourseEnrollmentUpd
         
     db.commit()
     db.refresh(enrollment)
+    if push_sync_to_all_edges:
+        background_tasks.add_task(push_sync_to_all_edges)
     return enrollment
 
 # ==========================================
@@ -415,3 +434,49 @@ def list_notifications_paginated(
         "page_size": page_size,
         "total_pages": total_pages,
     }
+
+
+@router.post("/notifications/{notification_id}/retry", response_model=schemas.NotificationResponse)
+def retry_notification(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    notif = db.query(Notification).filter_by(notification_id=notification_id).first()
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    if notif.status == "SENT":
+        raise HTTPException(status_code=400, detail="Notification has already been sent")
+
+    payload = build_notification(
+        recipient_user_id=notif.recipient_user_id,
+        title=notif.title,
+        body=notif.body,
+        appointment_id=notif.appointment_id,
+        event_type=notif.event_type or "APPOINTMENT_REMINDER",
+    )
+    broker = Broker()
+    if broker.publish(payload.as_dict()):
+        notif.status = "QUEUED"
+        notif.delivery_error = None
+    else:
+        notif.status = "RETRYING"
+        notif.delivery_error = "Broker unavailable"
+    notif.attempt_count = (notif.attempt_count or 0) + 1
+    db.commit()
+    db.refresh(notif)
+    return notif
+
+
+@router.delete("/notifications/{notification_id}")
+def delete_notification(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    notif = db.query(Notification).filter_by(notification_id=notification_id).first()
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    db.delete(notif)
+    db.commit()
+    return {"detail": "Notification deleted successfully"}
