@@ -167,3 +167,25 @@ def test_spectral_suppressor_crushes_echo_under_variable_os_buffer_jitter():
 
     suppression_db = 10.0 * np.log10(in_energy / max(out_energy, 1e-12))
     assert suppression_db >= 15.0, f"Expected >= 15 dB echo suppression under OS jitter, got {suppression_db:.2f} dB"
+
+
+def test_detect_pipewire_aec_active():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from access_control.ui.access_control_gui.controllers.chatbot_controller import detect_pipewire_aec_active
+
+    # Windows always returns False
+    with patch("access_control.ui.access_control_gui.controllers.chatbot_controller.os.name", "nt"):
+        assert detect_pipewire_aec_active() is False
+
+    # Linux with kiosk_aec_source active returns True
+    fake_ok = SimpleNamespace(returncode=0, stdout="Server Name: PipeWire\nDefault Source: kiosk_aec_source\n")
+    with patch("access_control.ui.access_control_gui.controllers.chatbot_controller.os.name", "posix"):
+        with patch("access_control.ui.access_control_gui.controllers.chatbot_controller.subprocess.run", return_value=fake_ok):
+            assert detect_pipewire_aec_active() is True
+
+    # Linux with raw USB mic default returns False
+    fake_raw = SimpleNamespace(returncode=0, stdout="Server Name: PipeWire\nDefault Source: alsa_input.usb-generic\n")
+    with patch("access_control.ui.access_control_gui.controllers.chatbot_controller.os.name", "posix"):
+        with patch("access_control.ui.access_control_gui.controllers.chatbot_controller.subprocess.run", return_value=fake_raw):
+            assert detect_pipewire_aec_active() is False

@@ -557,21 +557,22 @@ Item {
                     scrollToBottom()
                 }
 
-                footer: ColumnLayout {
+                footer: Column {
+                    id: footerCol
                     width: history.width
                     spacing: 8
+                    topPadding: 8
+                    bottomPadding: 8
 
                     // In-flight User Message Bubble (voice query while being spoken/processed)
                     Rectangle {
                         id: inFlightUserBubble
+                        objectName: "inFlightUserBubble"
                         visible: root.transcribedText.trim().length > 0 && !root.isUserTextCommitted(root.transcribedText)
-                        Layout.alignment: Qt.AlignRight
-                        Layout.preferredWidth: visible ? Math.min(history.width * 0.86, 500) : 0
-                        implicitWidth: Math.min(history.width * 0.86, 500)
-                        width: Math.min(history.width * 0.86, 500)
-                        Layout.preferredHeight: visible ? (userInFlightCol.implicitHeight + 20) : 0
+                        width: Math.min(footerCol.width * 0.86, 500)
+                        x: footerCol.width - width
                         implicitHeight: userInFlightCol.implicitHeight + 20
-                        height: implicitHeight
+                        height: visible ? implicitHeight : 0
                         radius: 12
                         gradient: Gradient {
                             orientation: Gradient.Horizontal
@@ -607,19 +608,16 @@ Item {
                     // Inline Organic Assistant Thinking / RAG Indicator
                     Rectangle {
                         id: inlineThinkingBubble
+                        objectName: "inlineThinkingBubble"
                         readonly property bool isSlowOrReconnecting: root.ragStatus.toLowerCase().indexOf("taking") !== -1
                             || root.ragStatus.toLowerCase().indexOf("waiting") !== -1
                             || root.ragStatus.toLowerCase().indexOf("reconnect") !== -1
                             || root.ragStatus.toLowerCase().indexOf("connect") !== -1
                             || root.ragStatus.toLowerCase().indexOf("retry") !== -1
                         visible: (root.ragStatus.length > 0 || (root.busy && root.partialText.trim().length === 0)) && root.partialText.trim().length === 0
-                        Layout.alignment: Qt.AlignLeft
-                        Layout.preferredWidth: visible ? Math.min(history.width * 0.82, 380) : 0
-                        implicitWidth: Math.min(history.width * 0.82, 380)
-                        width: Math.min(history.width * 0.82, 380)
-                        Layout.preferredHeight: visible ? 36 : 0
-                        implicitHeight: 36
-                        height: 36
+                        x: 0
+                        width: Math.min(footerCol.width * 0.82, 380)
+                        height: visible ? 36 : 0
                         radius: 10
                         color: isSlowOrReconnecting ? "#fffbeb" : "#f0fdf4"
                         border.width: 1
@@ -676,14 +674,12 @@ Item {
                     // In-flight Assistant Streaming Bubble
                     Rectangle {
                         id: inFlightAssistantBubble
+                        objectName: "inFlightAssistantBubble"
                         visible: root.partialText.trim().length > 0 && !root.isAssistantTextCommitted(root.partialText)
-                        Layout.alignment: Qt.AlignLeft
-                        Layout.preferredWidth: visible ? Math.min(history.width * 0.86, 500) : 0
-                        implicitWidth: Math.min(history.width * 0.86, 500)
-                        width: Math.min(history.width * 0.86, 500)
-                        Layout.preferredHeight: visible ? (botInFlightCol.implicitHeight + 20) : 0
+                        x: 0
+                        width: Math.min(footerCol.width * 0.86, 500)
                         implicitHeight: botInFlightCol.implicitHeight + 20
-                        height: implicitHeight
+                        height: visible ? implicitHeight : 0
                         radius: 12
                         color: "#ffffff"
                         border.width: 1
@@ -732,14 +728,16 @@ Item {
             // Campus Navigation Card (Light Theme: Multi-Step Directions + Companion QR Code)
             Rectangle {
                 id: navCard
-                Layout.fillWidth: true
-                Layout.margins: 10
+                objectName: "navCard"
+                x: 10
+                width: Math.max(0, footerCol.width - 20)
                 radius: 10
                 color: "#ffffff"
                 border.width: 1
                 border.color: "#cbd5e1"
                 visible: root.currentNavigation !== null && root.currentNavigation !== undefined && Object.keys(root.currentNavigation).length > 0
                 implicitHeight: navCol.implicitHeight + 20
+                height: visible ? implicitHeight : 0
 
                 // Indigo left border accent strip
                 Rectangle {
@@ -1185,24 +1183,28 @@ Item {
 
                     Rectangle {
                         id: bubble
+                        objectName: modelData.role === "user" ? "committedUserBubble" : "committedAssistantBubble"
                         width: Math.min(parent.width * 0.86, 500)
                         x: modelData.role === "user" ? parent.width - width : 0
                         implicitHeight: messageColumn.implicitHeight + 20
                         height: implicitHeight
                         radius: 12
 
-                        // User: Vibrant Royal Blue to Indigo Gradient (matches preview)
-                        // Assistant: Elevated White Card with border (matches preview)
-                        gradient: modelData.role === "user" ? userGrad : null
-                        color: modelData.role === "user" ? "transparent" : (modelData.role === "system" ? "#f1f5f9" : "#ffffff")
+                        // User: Vibrant Royal Blue to Indigo Gradient (solid fallback + dedicated gradient fill)
+                        // Assistant: Elevated White Card with border
+                        color: modelData.role === "user" ? "#2563eb" : (modelData.role === "system" ? "#f1f5f9" : "#ffffff")
                         border.width: modelData.role === "user" ? 0 : 1
-                        border.color: modelData.role === "system" ? "#e2e8f0" : "#e2e8f0"
+                        border.color: "#e2e8f0"
 
-                        Gradient {
-                            id: userGrad
-                            orientation: Gradient.Horizontal
-                            GradientStop { position: 0.0; color: "#2563eb" } // blue-600
-                            GradientStop { position: 1.0; color: "#4f46e5" } // indigo-600
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: parent.radius
+                            visible: modelData.role === "user"
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: "#2563eb" } // blue-600
+                                GradientStop { position: 1.0; color: "#4f46e5" } // indigo-600
+                            }
                         }
 
                         Column {

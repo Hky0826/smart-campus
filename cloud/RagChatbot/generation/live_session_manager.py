@@ -1005,6 +1005,7 @@ class GeminiLiveSession:
 
     async def _reader(self) -> None:
         is_mock = type(self._session).__name__ == "FakeSession"
+        pending_tool_before_output = False
         try:
             while self.is_connected and self._session is not None:
                 try:
@@ -1057,11 +1058,13 @@ class GeminiLiveSession:
                         # but enqueue only one copy when a provider sends both shapes.
                         top_level_audio = _coerce_audio_bytes(getattr(response, "data", None))
                         if top_level_audio is not None:
+                            pending_tool_before_output = False
                             await self._events.put({"type": "audio", "data": top_level_audio})
 
                         if content is None:
                             if tool_calls:
                                 self._tool_call_pending = True
+                                pending_tool_before_output = True
                                 logger.info("Gemini Live tool call received count=%d", len(tool_calls))
                                 await self._events.put({"type": "tool_call", "calls": tool_calls})
                             error = getattr(response, "error", None)
@@ -1071,6 +1074,7 @@ class GeminiLiveSession:
 
                         output_transcription = getattr(content, "output_transcription", None)
                         if output_transcription is not None and getattr(output_transcription, "text", None):
+                            pending_tool_before_output = False
                             await self._events.put({"type": "output_transcript", "text": output_transcription.text})
 
                         model_turn = getattr(content, "model_turn", None)
@@ -1084,6 +1088,7 @@ class GeminiLiveSession:
                                     add_tool_call(function_call)
                         if tool_calls:
                             self._tool_call_pending = True
+                            pending_tool_before_output = True
                             logger.info("Gemini Live tool call received count=%d", len(tool_calls))
                             await self._events.put({"type": "tool_call", "calls": tool_calls})
 
@@ -1092,14 +1097,19 @@ class GeminiLiveSession:
                                 inline_data = getattr(part, "inline_data", None)
                                 data = _coerce_audio_bytes(getattr(inline_data, "data", None)) if inline_data else None
                                 if data is not None:
+                                    pending_tool_before_output = False
                                     await self._events.put({"type": "audio", "data": data})
 
                         if getattr(content, "interrupted", False):
+                            pending_tool_before_output = False
                             await self._events.put({"type": "interrupted"})
                         if getattr(content, "turn_complete", False):
+                            is_pre_tool = bool(tool_calls or pending_tool_before_output)
+                            if is_pre_tool:
+                                pending_tool_before_output = False
                             await self._events.put({
                                 "type": "turn_complete",
-                                "pre_tool": bool(tool_calls),
+                                "pre_tool": is_pre_tool,
                             })
                 except asyncio.CancelledError:
                     raise

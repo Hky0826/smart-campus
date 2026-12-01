@@ -449,13 +449,19 @@ class AccessController(QObject):
                         if not already_has_user:
                             history.append({"role": "user", "content": user_text, "created_at": now_iso, "citations": []})
                     if bot_text:
-                        history.append({
-                            "role": "assistant",
-                            "content": bot_text,
-                            "created_at": now_iso,
-                            "citations": citations,
-                            "options": options,
-                        })
+                        already_has_bot = bool(
+                            history
+                            and history[-1].get("role") == "assistant"
+                            and str(history[-1].get("content") or "").strip() == str(bot_text).strip()
+                        )
+                        if not already_has_bot:
+                            history.append({
+                                "role": "assistant",
+                                "content": bot_text,
+                                "created_at": now_iso,
+                                "citations": citations,
+                                "options": options,
+                            })
                     self._live_history = history
                     self._merge_chat_session({**self._session, "conversation_history": history})
                 self._transcribed_text = ""

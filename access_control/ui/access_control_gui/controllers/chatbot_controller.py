@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import queue
+import subprocess
 import threading
 import time
 import wave
@@ -67,7 +68,7 @@ def _load_speech_threshold() -> float:
 
 
 SPEECH_THRESHOLD_RMS = _load_speech_threshold()
-DEFAULT_OUTPUT_GAIN = float(os.getenv("EDGE_LIVE_OUTPUT_GAIN", "0.65"))
+DEFAULT_OUTPUT_GAIN = float(os.getenv("EDGE_LIVE_OUTPUT_GAIN", "0.60"))
 DEFAULT_MIC_GAIN = float(os.getenv("EDGE_LIVE_MIC_GAIN", "0.80"))
 DEFAULT_BARGE_IN_THRESHOLD = float(os.getenv("EDGE_LIVE_BARGE_IN_THRESHOLD", "350.0"))
 DEFAULT_COOLING_OFF_MS = float(os.getenv("EDGE_LIVE_COOLING_OFF_MS", "100.0"))
@@ -77,9 +78,40 @@ DEFAULT_PRE_ROLL_CHUNKS = int(os.getenv("EDGE_LIVE_PRE_ROLL_CHUNKS", "3"))
 DEFAULT_MIC_BLOCKSIZE = int(os.getenv("EDGE_LIVE_MIC_BLOCKSIZE", "640"))  # 40ms @ 16kHz
 DEFAULT_OUTPUT_BLOCKSIZE = int(os.getenv("EDGE_LIVE_OUTPUT_BLOCKSIZE", "960"))  # 40ms @ 24kHz
 DEFAULT_AEC_ENABLED = os.getenv("EDGE_LIVE_AEC_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+DEFAULT_AEC_MODE = os.getenv("EDGE_LIVE_AEC_MODE", "auto").strip().lower()  # auto | python | pipewire | off
+DEFAULT_VOICE_BARGE_IN = os.getenv("EDGE_LIVE_VOICE_BARGE_IN", "true").strip().lower() in {"1", "true", "yes", "on"}
 DEFAULT_BARGE_CONFIRM_FRAMES = max(1, int(os.getenv("EDGE_LIVE_BARGE_CONFIRM_FRAMES", "2")))
 DEFAULT_ECHO_WINDOW_SEC = float(os.getenv("EDGE_LIVE_ECHO_WINDOW_SEC", "0.35"))
 DEFAULT_AEC_BARGE_RATIO = float(os.getenv("EDGE_LIVE_AEC_BARGE_RATIO", "0.14"))
+
+
+def detect_pipewire_aec_active() -> bool:
+    """Return True on Linux when PipeWire/PulseAudio default source is an echo-cancel virtual mic."""
+    if os.name != "posix":
+        return False
+    aec_markers = ("kiosk_aec", "echo_cancel", "echo-cancel", "aec_source")
+    for cmd in (["pactl", "info"], ["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"]):
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                continue
+            out_lower = proc.stdout.lower()
+            if cmd[0] == "pactl":
+                for line in out_lower.splitlines():
+                    if "default source:" in line and any(m in line for m in aec_markers):
+                        return True
+            else:
+                if any(m in out_lower for m in aec_markers):
+                    return True
+        except Exception:
+            continue
+    return False
 
 
 def _filter_and_calculate_rms(
@@ -225,12 +257,23 @@ class _LiveDuplexWorker(QThread):
 
         playback_busy_until = 0.0
         last_speaker_rms = 0.0
+        pipewire_aec_active = (
+            DEFAULT_AEC_MODE == "pipewire"
+            or (DEFAULT_AEC_MODE == "auto" and detect_pipewire_aec_active())
+        )
+        run_python_aec = (
+            DEFAULT_AEC_ENABLED
+            and DEFAULT_AEC_MODE != "off"
+            and (DEFAULT_AEC_MODE == "python" or (DEFAULT_AEC_MODE == "auto" and not pipewire_aec_active))
+        )
+        if pipewire_aec_active:
+            logger.info("OS-level PipeWire WebRTC AEC detected; skipping redundant Python waveform AEC.")
         aec = (
             AcousticEchoCanceller(
                 mic_sample_rate=16000,
                 block_size=DEFAULT_MIC_BLOCKSIZE,
             )
-            if DEFAULT_AEC_ENABLED
+            if (run_python_aec or pipewire_aec_active)
             else None
         )
         last_user_query = [""]
@@ -373,7 +416,7 @@ class _LiveDuplexWorker(QThread):
                             self.assistantAudioLevelChanged.emit(min(1.0, max(0.0, spk_rms / 2500.0)))
 
                             duration = len(pcm_bytes) / 48000.0
-                            min_hangover = 0.40 if aec is not None else 0.35
+                            min_hangover = 0.20 if pipewire_aec_active else (0.40 if run_python_aec else 0.35)
                             hangover_sec = max(min_hangover, self._cooling_off_ms / 1000.0)
                             playback_busy_until = max(playback_busy_until, time.monotonic()) + duration + hangover_sec
                             try:
@@ -618,8 +661,8 @@ class _LiveDuplexWorker(QThread):
                                 # Drop microphone chunks until backend emits ready event
                                 continue
 
-                            # Adaptive Acoustic Echo Cancellation (subtracts known speaker playback)
-                            if aec is not None:
+                            # Adaptive Acoustic Echo Cancellation (skipped when OS PipeWire WebRTC AEC is active)
+                            if run_python_aec and aec is not None:
                                 pcm_chunk = aec.process_mic_pcm(pcm_chunk)
 
                             # High-pass filter (150 Hz) and calculate RMS on echo-cancelled audio
@@ -635,16 +678,21 @@ class _LiveDuplexWorker(QThread):
 
                             # Echo suppression & multi-frame adaptive barge-in
                             if is_playing:
+                                if not DEFAULT_VOICE_BARGE_IN:
+                                    consecutive_barge_count = 0
+                                    barge_pre_roll.clear()
+                                    continue
                                 ref_rms = max(
                                     last_speaker_rms,
                                     aec.recent_speaker_rms(DEFAULT_ECHO_WINDOW_SEC, now=now) if aec is not None else 0.0,
                                 )
+                                aec_active = pipewire_aec_active or run_python_aec
                                 effective_barge_ratio = (
-                                    min(self._barge_ratio, DEFAULT_AEC_BARGE_RATIO)
-                                    if aec is not None
+                                    min(self._barge_ratio, 0.12 if pipewire_aec_active else DEFAULT_AEC_BARGE_RATIO)
+                                    if aec_active
                                     else self._barge_ratio
                                 )
-                                barge_margin = 60.0 if aec is not None else 120.0
+                                barge_margin = 50.0 if pipewire_aec_active else (60.0 if run_python_aec else 120.0)
                                 dynamic_barge_thresh = max(
                                     self._barge_threshold,
                                     effective_barge_ratio * ref_rms + barge_margin,

@@ -184,3 +184,72 @@ def test_stop_voice_loop_retains_running_qthread_until_finished():
     assert worker.wait(2000) is True
     _APP.processEvents()
     assert worker not in chat._retiring_workers
+
+
+def test_chatbot_view_stt_bubble_does_not_overlap_or_disappear_when_assistant_responds():
+    """Regression test: ListView.footer must stack inFlightUserBubble above inFlightAssistantBubble without overlap."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[4]
+    qml_path = repo_root / "access_control" / "ui" / "access_control_gui" / "qml" / "ChatbotView.qml"
+    script = f"""
+import os, sys
+os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+from PySide6.QtCore import QUrl, QEventLoop, QTimer
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickView
+
+app = QGuiApplication(sys.argv)
+def wait(ms=40):
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+view = QQuickView()
+view.setSource(QUrl.fromLocalFile(r'{qml_path}'))
+assert not view.errors(), [e.toString() for e in view.errors()]
+view.show()
+wait(50)
+root = view.rootObject()
+root.setProperty('messages', [
+    {{'role': 'assistant', 'content': 'Hello!'}},
+    {{'role': 'user', 'content': 'Previous question'}},
+    {{'role': 'assistant', 'content': 'Previous answer'}},
+])
+root.setProperty('transcribedText', 'Where is the library?')
+root.setProperty('partialText', 'The library is on Level 2.')
+wait(60)
+
+history = root.findChild(object, 'historyListView')
+footer = history.property('footerItem')
+kids = {{c.objectName(): c for c in footer.childItems()}}
+user_b = kids['inFlightUserBubble']
+bot_b = kids['inFlightAssistantBubble']
+
+assert footer.height() > 80, f'Expected non-zero footer height, got {{footer.height()}}'
+assert user_b.property('visible') is True, 'STT user bubble should remain visible'
+assert bot_b.property('visible') is True, 'Assistant streaming bubble should be visible'
+assert user_b.height() > 20 and bot_b.height() > 20
+assert bot_b.y() >= user_b.y() + user_b.height(), (
+    f'Assistant bubble (y={{bot_b.y()}}) overlaps STT user bubble (y={{user_b.y()}}, h={{user_b.height()}})'
+)
+
+# Verify committed user bubble renders opaque blue/indigo (never transparent white-on-white)
+content = history.property('contentItem')
+committed_user = None
+for item in content.childItems():
+    for sub in item.childItems():
+        if sub.objectName() == 'committedUserBubble':
+            committed_user = sub
+assert committed_user is not None, 'committedUserBubble delegate not found'
+col = committed_user.property('color')
+assert col.alpha() == 255 and col.blue() > 200, f'Expected opaque blue bubble, got {{col}}'
+img = view.grabWindow()
+pos = committed_user.mapToScene(committed_user.boundingRect().topLeft())
+px = img.pixelColor(int(pos.x() + committed_user.width() - 12), int(pos.y() + 8))
+assert px.blue() > 180 and px.red() < 120, f'Expected rendered royal-blue/indigo pixel, got {{px}}'
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, f"QML regression check failed:\n{proc.stdout}\n{proc.stderr}"
