@@ -24,6 +24,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from pydantic import BaseModel
 
 from ..setup_sqlite import backfill_missing_sync_keys, connect_edge_sqlite, initialize_sqlite_database, migrate_legacy_schema, table_columns
+from .access_policy import clear_policy_freshness, configured_max_policy_age_seconds, record_policy_freshness
 from .utils.sync_key import generate_sync_key
 from .device_signing import signed_headers, validate_cloud_url
 
@@ -39,15 +40,19 @@ class SQLiteEdgeDB:
         self.db_path = Path(db_path)
         self.encryption_key = encryption_key or os.getenv("EDGE_DB_ENCRYPTION_KEY", "")
         self.lock = threading.Lock()
+        self._last_sync_timestamp: Optional[str] = None
+        self._pending_sync_timestamp: Optional[str] = None
+        self._pending_policy_metadata: Optional[Dict[str, Any]] = None
         self.initialize_schema()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def _get_connection(self, *, wal_mode: bool = False) -> sqlite3.Connection:
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         return connect_edge_sqlite(
             self.db_path,
             encryption_key=self.encryption_key,
             foreign_keys=True,
-            wal_mode=True,
+            wal_mode=wal_mode,
             busy_timeout_ms=5000,
             row_factory=None,
         )
@@ -63,7 +68,7 @@ class SQLiteEdgeDB:
                     # stdlib sqlite3 module would leave it unencrypted or fail
                     # with "file is not a database".
                     self.db_path.parent.mkdir(parents=True, exist_ok=True)
-                    conn = self._get_connection()
+                    conn = self._get_connection(wal_mode=True)
                     try:
                         conn.executescript((Path(__file__).resolve().parents[1] / "setup_sqlite.sql").read_text(encoding="utf-8"))
                         migrate_legacy_schema(conn.cursor())
@@ -499,10 +504,98 @@ class SQLiteEdgeDB:
                     values["cloud_device_id"] = device_id
                 if any(value is None for k, value in values.items() if k != "cloud_device_id"):
                     conn.execute("DELETE FROM sync_metadata WHERE key IN ('cloud_node_id', 'policy_version', 'policy_synced_at')")
+                    clear_policy_freshness(self.db_path)
                 else:
                     for key, value in values.items():
                         conn.execute("INSERT INTO sync_metadata (key, val) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET val=excluded.val", (key, str(value)))
+                    record_policy_freshness(
+                        self.db_path,
+                        policy_version=policy_version,
+                        synced_at=synced_at,
+                        node_id=node_id,
+                        device_id=device_id,
+                    )
+                self._pending_policy_metadata = None
                 conn.commit()
+            finally:
+                conn.close()
+
+    def get_policy_metadata(self) -> Dict[str, Optional[str]]:
+        with self.lock:
+            conn = self._get_connection()
+            try:
+                rows = conn.execute(
+                    "SELECT key, val FROM sync_metadata WHERE key IN ('cloud_node_id', 'cloud_device_id', 'policy_version', 'policy_synced_at')"
+                ).fetchall()
+                return {str(k): (str(v) if v is not None else None) for k, v in rows}
+            finally:
+                conn.close()
+
+    def record_idle_sync_heartbeat(
+        self,
+        *,
+        timestamp: Optional[str] = None,
+        policy_version: Optional[str] = None,
+        policy_synced_at: Optional[str] = None,
+        node_id: int | None = None,
+        device_id: Optional[str] = None,
+    ) -> None:
+        """Advance sync cursor and policy freshness in RAM without writing to SQLite."""
+        with self.lock:
+            if timestamp:
+                self._last_sync_timestamp = timestamp
+                self._pending_sync_timestamp = timestamp
+            if policy_version and policy_synced_at:
+                record_policy_freshness(
+                    self.db_path,
+                    policy_version=policy_version,
+                    synced_at=policy_synced_at,
+                    node_id=node_id,
+                    device_id=device_id,
+                )
+                self._pending_policy_metadata = {
+                    "node_id": node_id,
+                    "policy_version": policy_version,
+                    "synced_at": policy_synced_at,
+                    "device_id": device_id,
+                }
+
+    def flush_sync_metadata(self) -> None:
+        """Persist any pending in-memory sync timestamps once (e.g. on clean shutdown)."""
+        with self.lock:
+            pending_ts = self._pending_sync_timestamp
+            pending_policy = self._pending_policy_metadata
+            if not pending_ts and not pending_policy:
+                return
+            conn = self._get_connection()
+            try:
+                if pending_ts:
+                    conn.execute(
+                        """
+                        INSERT INTO sync_metadata (key, val) VALUES ('last_synced_at', ?)
+                        ON CONFLICT(key) DO UPDATE SET val = excluded.val
+                        """,
+                        (pending_ts,),
+                    )
+                if pending_policy and pending_policy.get("node_id") is not None and pending_policy.get("policy_version") and pending_policy.get("synced_at"):
+                    values = {
+                        "cloud_node_id": pending_policy["node_id"],
+                        "policy_version": pending_policy["policy_version"],
+                        "policy_synced_at": pending_policy["synced_at"],
+                    }
+                    if pending_policy.get("device_id"):
+                        values["cloud_device_id"] = pending_policy["device_id"]
+                    for key, value in values.items():
+                        conn.execute(
+                            "INSERT INTO sync_metadata (key, val) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET val=excluded.val",
+                            (key, str(value)),
+                        )
+                conn.commit()
+                self._pending_sync_timestamp = None
+                self._pending_policy_metadata = None
+            except Exception:
+                conn.rollback()
+                logger.exception("Failed to flush pending sync metadata")
             finally:
                 conn.close()
 
@@ -558,14 +651,37 @@ class SQLiteEdgeDB:
             finally:
                 conn.close()
 
+    def count_local_users(self) -> int:
+        with self.lock:
+            conn = self._get_connection()
+            try:
+                row = conn.execute("SELECT COUNT(*) FROM device_users").fetchone()
+                return int(row[0]) if row else 0
+            finally:
+                conn.close()
+
+    def count_unsynced_logs(self) -> int:
+        with self.lock:
+            conn = self._get_connection()
+            try:
+                row = conn.execute("SELECT COUNT(*) FROM device_auth_logs WHERE sync_status = 0").fetchone()
+                return int(row[0]) if row else 0
+            finally:
+                conn.close()
+
     def get_last_sync_timestamp(self) -> Optional[str]:
         with self.lock:
+            if self._last_sync_timestamp is not None:
+                return self._last_sync_timestamp
             conn = self._get_connection()
             cursor = conn.cursor()
             try:
                 cursor.execute("SELECT val FROM sync_metadata WHERE key = 'last_synced_at'")
                 row = cursor.fetchone()
-                return row[0] if row else None
+                if row and row[0]:
+                    self._last_sync_timestamp = str(row[0])
+                    return self._last_sync_timestamp
+                return None
             finally:
                 conn.close()
 
@@ -582,6 +698,8 @@ class SQLiteEdgeDB:
                     (timestamp,),
                 )
                 conn.commit()
+                self._last_sync_timestamp = timestamp
+                self._pending_sync_timestamp = None
             except Exception:
                 conn.rollback()
                 logger.exception("Failed to save sync timestamp")
@@ -621,8 +739,8 @@ class SQLiteEdgeDB:
             conn = self._get_connection()
             cursor = conn.cursor()
             try:
-                backfill_missing_sync_keys(cursor, "device_auth_logs")
-                conn.commit()
+                if backfill_missing_sync_keys(cursor, "device_auth_logs"):
+                    conn.commit()
                 cursor.execute(
                     """
                     SELECT
@@ -755,8 +873,8 @@ class SQLiteEdgeDB:
             conn = self._get_connection()
             cursor = conn.cursor()
             try:
-                backfill_missing_sync_keys(cursor, "device_surveillance_logs")
-                conn.commit()
+                if backfill_missing_sync_keys(cursor, "device_surveillance_logs"):
+                    conn.commit()
                 cursor.execute(
                     """
                     SELECT
@@ -953,13 +1071,24 @@ def create_edge_app(
 class DownstreamSyncWorker:
     """Polls cloud database deltas into the local SQLite cache."""
 
-    def __init__(self, db: SQLiteEdgeDB, cloud_url: str, poll_interval_sec: int = 60, device_id: str = "", device_secret: str = "", allow_insecure_loopback: bool = False) -> None:
+    def __init__(
+        self,
+        db: SQLiteEdgeDB,
+        cloud_url: str,
+        poll_interval_sec: int = 60,
+        device_id: str = "",
+        device_secret: str = "",
+        allow_insecure_loopback: bool = False,
+        ws_poll_interval_sec: int = 120,
+    ) -> None:
         self.db = db
         self.cloud_url = cloud_url.rstrip("/")
         validate_cloud_url(cloud_url, allow_insecure_loopback)
         self.device_secret = device_secret or os.getenv("EDGE_SYNC_DEVICE_SECRET", "")
         self.device_id = device_id or os.getenv("EDGE_SYNC_DEVICE_ID", "")
         self.poll_interval = poll_interval_sec
+        self.ws_poll_interval = ws_poll_interval_sec
+        self.ws_status_fn = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -970,16 +1099,19 @@ class DownstreamSyncWorker:
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
-    def set_config_update_callback(self, callback) -> None:
-        if self.downstream is not None:
-            self.downstream.on_config_update = callback
-        if self.ws_client is not None:
-            self.ws_client._on_config_update = callback
-
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread:
             self._thread.join(timeout=3)
+
+    def _next_poll_interval(self) -> int:
+        base = max(1, int(self.poll_interval))
+        if callable(self.ws_status_fn) and self.ws_status_fn():
+            max_age = configured_max_policy_age_seconds() or 300
+            safe_ws_cap = max(30, max_age // 2)
+            target = min(max(30, int(self.ws_poll_interval)), safe_ws_cap)
+            return max(base, target)
+        return base
 
     def _run_loop(self) -> None:
         try:
@@ -992,7 +1124,7 @@ class DownstreamSyncWorker:
                 self.perform_sync()
             except Exception:
                 logger.exception("Sync error in background downstream loop")
-            self._stop_event.wait(self.poll_interval)
+            self._stop_event.wait(self._next_poll_interval())
 
     def perform_startup_cleanup(self) -> None:
         url = f"{self.cloud_url}/api/sync/downstream/user-ids"
@@ -1016,10 +1148,14 @@ class DownstreamSyncWorker:
 
     def perform_sync(self) -> None:
         # Request access_control module templates from cloud (openvc_sface embeddings)
-        params = {"module": "access_control"}
+        params: Dict[str, str] = {"module": "access_control"}
         last_sync = self.db.get_last_sync_timestamp()
+        policy_meta = self.db.get_policy_metadata()
+        local_policy_version = policy_meta.get("policy_version")
         if last_sync:
             params["last_synced_at"] = last_sync
+            if local_policy_version:
+                params["known_policy_version"] = local_policy_version
 
         url = f"{self.cloud_url}/api/sync/downstream/delta"
         try:
@@ -1029,36 +1165,89 @@ class DownstreamSyncWorker:
                 return
 
             data = response.json()
-            self.db.save_users_delta(data.get("users", []))
-            self.db.save_authorization_snapshot(
-                data.get("roles", []),
-                data.get("user_roles", data.get("device_user_roles", [])),
-                rbac=data.get("node_rbac", []),
-                device_rbac=data.get("device_rbac") if "device_rbac" in data else None,
-                node_user_access=data.get("node_user_access") if "node_user_access" in data else None,
-                device_user_access=data.get("device_user_access") if "device_user_access" in data else None,
-            )
-            self.db.save_policy_metadata(
-                node_id=data.get("node_id"),
-                policy_version=data.get("policy_version"),
-                synced_at=data.get("policy_synced_at") or data.get("timestamp"),
-                device_id=self.device_id,
+            users = data.get("users", [])
+            deleted_ids = data.get("deleted_user_ids", [])
+            incoming_node_id = data.get("node_id")
+            incoming_version = data.get("policy_version")
+            incoming_synced_at = data.get("policy_synced_at") or data.get("timestamp")
+            timestamp = data.get("timestamp")
+            policy_unchanged = bool(data.get("policy_unchanged"))
+
+            db_modified = False
+            if users:
+                self.db.save_users_delta(users)
+                db_modified = True
+
+            metadata_matches = (
+                incoming_version is not None
+                and incoming_version == local_policy_version
+                and (
+                    (incoming_node_id is None and policy_meta.get("cloud_node_id") is None)
+                    or (incoming_node_id is not None and str(incoming_node_id) == policy_meta.get("cloud_node_id"))
+                )
+                and (not self.device_id or self.device_id == policy_meta.get("cloud_device_id"))
             )
 
-            deleted_ids = data.get("deleted_user_ids", [])
+            wrote_policy_metadata = False
+            if policy_unchanged:
+                # Cloud omitted unchanged snapshot arrays; only write metadata if node/device binding changed.
+                if not metadata_matches:
+                    self.db.save_policy_metadata(
+                        node_id=incoming_node_id,
+                        policy_version=incoming_version,
+                        synced_at=incoming_synced_at,
+                        device_id=self.device_id,
+                    )
+                    wrote_policy_metadata = True
+                    db_modified = True
+            elif not (metadata_matches and not users and not deleted_ids):
+                self.db.save_authorization_snapshot(
+                    data.get("roles", []),
+                    data.get("user_roles", data.get("device_user_roles", [])),
+                    rbac=data.get("node_rbac", []),
+                    device_rbac=data.get("device_rbac") if "device_rbac" in data else None,
+                    node_user_access=data.get("node_user_access") if "node_user_access" in data else None,
+                    device_user_access=data.get("device_user_access") if "device_user_access" in data else None,
+                )
+                self.db.save_policy_metadata(
+                    node_id=incoming_node_id,
+                    policy_version=incoming_version,
+                    synced_at=incoming_synced_at,
+                    device_id=self.device_id,
+                )
+                wrote_policy_metadata = True
+                db_modified = True
+
             if deleted_ids:
                 self.db.delete_users_locally(deleted_ids)
+                db_modified = True
 
-            timestamp = data.get("timestamp")
-            if timestamp:
-                self.db.update_last_sync_timestamp(timestamp)
+            if db_modified:
+                if timestamp:
+                    self.db.update_last_sync_timestamp(timestamp)
+                if not wrote_policy_metadata:
+                    self.db.record_idle_sync_heartbeat(
+                        policy_version=incoming_version,
+                        policy_synced_at=incoming_synced_at,
+                        node_id=incoming_node_id,
+                        device_id=self.device_id,
+                    )
+            else:
+                # Zero-write idle poll: advance sync cursor and policy freshness lease in RAM only.
+                self.db.record_idle_sync_heartbeat(
+                    timestamp=timestamp,
+                    policy_version=incoming_version,
+                    policy_synced_at=incoming_synced_at,
+                    node_id=incoming_node_id,
+                    device_id=self.device_id,
+                )
 
             remote_access_cfg = data.get("access_config")
             if isinstance(remote_access_cfg, dict) and remote_access_cfg:
-                from .config import persist_access_config_overrides
-                applied = persist_access_config_overrides(remote_access_cfg)
+                from .config import sync_access_config_overrides
+                applied, changed = sync_access_config_overrides(remote_access_cfg)
                 cb = getattr(self, "on_config_update", None)
-                if callable(cb) and applied:
+                if callable(cb) and changed:
                     cb(applied)
         except requests.exceptions.RequestException as exc:
             logger.warning("Downstream cloud sync offline (%s: %s). Operating in local offline mode.", url, type(exc).__name__)
@@ -1104,12 +1293,6 @@ class UpstreamSyncClient:
         self._heartbeat_thread.start()
         self._replay_thread.start()
 
-    def set_config_update_callback(self, callback) -> None:
-        if self.downstream is not None:
-            self.downstream.on_config_update = callback
-        if self.ws_client is not None:
-            self.ws_client._on_config_update = callback
-
     def stop(self) -> None:
         self._stop_event.set()
         if self._heartbeat_thread:
@@ -1128,8 +1311,8 @@ class UpstreamSyncClient:
         pending_logs = None
         last_sync_at = None
         try:
-            cached_users = len(self.db.get_local_user_ids())
-            pending_logs = len(self.db.get_unsynced_logs())
+            cached_users = self.db.count_local_users()
+            pending_logs = self.db.count_unsynced_logs()
             last_sync_at = self.db.get_last_sync_timestamp()
         except Exception:
             pass
@@ -1345,12 +1528,6 @@ class EdgeWebSocketClient:
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="edge-ws-client")
         self._thread.start()
 
-    def set_config_update_callback(self, callback) -> None:
-        if self.downstream is not None:
-            self.downstream.on_config_update = callback
-        if self.ws_client is not None:
-            self.ws_client._on_config_update = callback
-
     def stop(self) -> None:
         self._stop_event.set()
         self.connected = False
@@ -1393,12 +1570,12 @@ class EdgeWebSocketClient:
                 logger.exception("WebSocket rotate_secret handler failed")
         elif msg_type == "config_update" and isinstance(msg.get("access_config"), dict):
             try:
-                from .config import persist_access_config_overrides
-                applied = persist_access_config_overrides(msg["access_config"])
+                from .config import sync_access_config_overrides
+                applied, changed = sync_access_config_overrides(msg["access_config"])
                 cb = getattr(self, "_on_config_update", None)
-                if callable(cb) and applied:
+                if callable(cb) and changed:
                     cb(applied)
-                logger.info("Applied live cloud access_config update via WebSocket (%s keys)", len(applied))
+                logger.info("Applied live cloud access_config update via WebSocket (%s keys, changed=%s)", len(applied), changed)
             except Exception:
                 logger.exception("WebSocket config_update handler failed")
 
@@ -1456,6 +1633,7 @@ class SyncEngine:
         remote_api_enabled: bool = False,
         installation_credential: str = "",
         database_encryption_key: str = "",
+        ws_poll_interval_sec: int = 120,
     ) -> None:
         self.db_path = Path(db_path)
         self.cloud_url = cloud_url
@@ -1464,6 +1642,7 @@ class SyncEngine:
         self.local_ip = local_ip
         self.local_port = local_port
         self.downstream_poll_interval_sec = downstream_poll_interval_sec
+        self.ws_poll_interval_sec = ws_poll_interval_sec
         self.log_push_interval_sec = log_push_interval_sec
         self.enabled = enabled
         self.device_secret = device_secret
@@ -1491,6 +1670,7 @@ class SyncEngine:
             local_ip=config.sync_local_ip,
             local_port=config.sync_local_port,
             downstream_poll_interval_sec=config.sync_downstream_poll_seconds,
+            ws_poll_interval_sec=getattr(config, "sync_ws_poll_seconds", 120),
             log_push_interval_sec=config.sync_log_push_interval_seconds,
             enabled=config.sync_enabled,
             device_secret=config.sync_device_secret,
@@ -1512,6 +1692,7 @@ class SyncEngine:
             self.db,
             cloud_url=self.cloud_url,
             poll_interval_sec=self.downstream_poll_interval_sec,
+            ws_poll_interval_sec=self.ws_poll_interval_sec,
             device_id=self.device_id,
             device_secret=self.device_secret,
             allow_insecure_loopback=self.allow_insecure_loopback,
@@ -1572,7 +1753,9 @@ class SyncEngine:
             on_trigger_sync=self.downstream.perform_sync,
             on_rotate_secret=_apply_rotated_secret,
         )
-        self.upstream.ws_status_fn = lambda: bool(self.ws_client and self.ws_client.connected)
+        ws_status_fn = lambda: bool(self.ws_client and self.ws_client.connected)
+        self.upstream.ws_status_fn = ws_status_fn
+        self.downstream.ws_status_fn = ws_status_fn
 
         self.upstream.start()
         self.downstream.start()
@@ -1604,6 +1787,8 @@ class SyncEngine:
             self.upstream.stop()
         if self.downstream:
             self.downstream.stop()
+        if self.db:
+            self.db.flush_sync_metadata()
         if self._server:
             self._server.should_exit = True
         if self._server_thread:

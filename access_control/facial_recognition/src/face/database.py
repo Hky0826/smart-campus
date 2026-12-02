@@ -16,7 +16,13 @@ import numpy as np
 from .matching import FaceTemplate, count_templates_by_user
 from ...setup_sqlite import connect_edge_sqlite
 from ..utils.sync_key import generate_sync_key
-from ..access_policy import AccessDecision, configured_max_policy_age_seconds, evaluate_access
+from ..access_policy import (
+    AccessDecision,
+    _utc,
+    configured_max_policy_age_seconds,
+    evaluate_access,
+    get_policy_freshness,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -238,13 +244,30 @@ class DeviceUserRepository:
                 from datetime import datetime
                 return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
+            parsed_synced_at = parse(synced_at)
+            lease = get_policy_freshness(self.db_path)
+            if (
+                lease is not None
+                and policy_version
+                and lease.policy_version == policy_version
+                and (lease.node_id is None or lease.node_id == effective_node)
+            ):
+                try:
+                    lease_synced_at = parse(lease.synced_at)
+                except ValueError:
+                    lease_synced_at = None
+                if lease_synced_at is not None and (
+                    parsed_synced_at is None or _utc(lease_synced_at) > _utc(parsed_synced_at)
+                ):
+                    parsed_synced_at = lease_synced_at
+
             max_age = configured_max_policy_age_seconds()
 
             return evaluate_access(
                 user_id=user_id, is_active=bool(row[0]), user_role_ids=user_roles,
                 allowed_role_ids=allowed_roles, allowed_user_ids=allowed_users,
                 node_id=effective_node,
-                policy_version=policy_version, policy_synced_at=parse(synced_at),
+                policy_version=policy_version, policy_synced_at=parsed_synced_at,
                 now=now, visitor_start=parse(row[1]), visitor_expiry=parse(row[2]),
                 max_age_seconds=max_age,
             )

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Iterable, Optional
+from pathlib import Path
+import threading
+from typing import Dict, Iterable, Optional
 
 
 import os
@@ -39,6 +41,75 @@ class AccessDecision:
     reason: str
     node_id: Optional[int]
     policy_version: Optional[str]
+
+
+@dataclass(frozen=True)
+class PolicyFreshnessLease:
+    """In-memory verification lease so idle cloud syncs do not rewrite SQLite."""
+
+    policy_version: str
+    synced_at: str
+    node_id: Optional[int] = None
+    device_id: Optional[str] = None
+
+
+_FRESHNESS_LOCK = threading.Lock()
+_POLICY_FRESHNESS_LEASES: Dict[str, PolicyFreshnessLease] = {}
+
+
+def _lease_key(db_path: str | Path | None) -> Optional[str]:
+    if db_path is None:
+        return None
+    raw = str(db_path).strip()
+    if not raw or raw == ":memory:":
+        return None
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except OSError:
+        return raw
+
+
+def record_policy_freshness(
+    db_path: str | Path | None,
+    *,
+    policy_version: str | None,
+    synced_at: str | None,
+    node_id: int | None = None,
+    device_id: str | None = None,
+) -> None:
+    """Record the latest cloud-verified policy freshness timestamp in RAM."""
+    key = _lease_key(db_path)
+    if key is None:
+        return
+    if not policy_version or not synced_at:
+        clear_policy_freshness(db_path)
+        return
+    lease = PolicyFreshnessLease(
+        policy_version=str(policy_version),
+        synced_at=str(synced_at),
+        node_id=int(node_id) if node_id is not None else None,
+        device_id=str(device_id) if device_id else None,
+    )
+    with _FRESHNESS_LOCK:
+        _POLICY_FRESHNESS_LEASES[key] = lease
+
+
+def get_policy_freshness(db_path: str | Path | None) -> Optional[PolicyFreshnessLease]:
+    """Return the latest in-memory freshness lease for ``db_path``, if any."""
+    key = _lease_key(db_path)
+    if key is None:
+        return None
+    with _FRESHNESS_LOCK:
+        return _POLICY_FRESHNESS_LEASES.get(key)
+
+
+def clear_policy_freshness(db_path: str | Path | None) -> None:
+    """Remove any cached in-memory freshness lease for ``db_path``."""
+    key = _lease_key(db_path)
+    if key is None:
+        return
+    with _FRESHNESS_LOCK:
+        _POLICY_FRESHNESS_LEASES.pop(key, None)
 
 
 def _utc(value: datetime) -> datetime:

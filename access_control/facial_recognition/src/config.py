@@ -195,8 +195,12 @@ def load_access_config_overrides() -> dict[str, object]:
         return {}
 
 
-def persist_access_config_overrides(overrides: dict[str, object]) -> dict[str, object]:
-    """Persist cloud-synced AccessControlConfig overrides atomically."""
+def sync_access_config_overrides(overrides: dict[str, object]) -> tuple[dict[str, object], bool]:
+    """Persist cloud-synced AccessControlConfig overrides only when content changed.
+
+    Returns ``(cleaned_overrides, changed)`` so callers skip both unnecessary
+    eMMC file rewrites and redundant pipeline/model reloads on idle polls.
+    """
     import json
 
     cleaned: dict[str, object] = {}
@@ -211,11 +215,24 @@ def persist_access_config_overrides(overrides: dict[str, object]) -> dict[str, o
         else:
             cleaned[key] = float(val)
 
+    serialized = json.dumps(cleaned, indent=2, sort_keys=True)
     path = ACCESS_CONFIG_OVERRIDES_PATH.expanduser()
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8") == serialized:
+            return cleaned, False
+    except OSError:
+        pass
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(cleaned, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.write_text(serialized, encoding="utf-8")
     os.replace(tmp, path)
+    return cleaned, True
+
+
+def persist_access_config_overrides(overrides: dict[str, object]) -> dict[str, object]:
+    """Persist cloud-synced AccessControlConfig overrides atomically when changed."""
+    cleaned, _ = sync_access_config_overrides(overrides)
     return cleaned
 
 
@@ -292,6 +309,7 @@ class RuntimeConfig:
     sync_local_ip: str = _env_str("EDGE_SYNC_LOCAL_IP", "ACCESS_LOCAL_IP", default_sync_local_ip())
     sync_local_port: int = _int_env("EDGE_SYNC_LOCAL_PORT", 8001, "ACCESS_SYNC_LOCAL_PORT")
     sync_downstream_poll_seconds: int = _int_env("EDGE_SYNC_DOWNSTREAM_POLL_SECONDS", 30, "ACCESS_SYNC_INTERVAL_SECONDS")
+    sync_ws_poll_seconds: int = _int_env("EDGE_SYNC_WS_POLL_SECONDS", 120)
     sync_log_push_interval_seconds: int = _int_env("EDGE_SYNC_LOG_PUSH_INTERVAL_SECONDS", 60)
     allow_insecure_loopback: bool = _bool_env(
         "EDGE_ALLOW_INSECURE_LOOPBACK",

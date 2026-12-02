@@ -31,10 +31,10 @@ def table_columns(cursor: sqlite3.Cursor, table_name: str) -> set[str]:
     return {row[1] for row in cursor.execute(f"PRAGMA table_info({table_name})").fetchall()}
 
 
-def backfill_missing_sync_keys(cursor: sqlite3.Cursor, table_name: str) -> None:
+def backfill_missing_sync_keys(cursor: sqlite3.Cursor, table_name: str) -> int:
     columns = table_columns(cursor, table_name)
     if "sync_key" not in columns or "log_id" not in columns:
-        return
+        return 0
 
     rows = cursor.execute(
         f"""
@@ -45,6 +45,7 @@ def backfill_missing_sync_keys(cursor: sqlite3.Cursor, table_name: str) -> None:
     ).fetchall()
     for (log_id,) in rows:
         cursor.execute(f"UPDATE {table_name} SET sync_key = ? WHERE log_id = ?", (generate_sync_key(), log_id))
+    return len(rows)
 
 
 def add_column_if_missing(cursor: sqlite3.Cursor, table_name: str, column_name: str, definition: str) -> None:
@@ -188,10 +189,11 @@ def connect_edge_sqlite(
     *,
     foreign_keys: bool = True,
     wal_mode: bool = False,
+    synchronous: str = "NORMAL",
     busy_timeout_ms: int = 5000,
     row_factory: Optional[object] = sqlite3.Row,
 ) -> sqlite3.Connection:
-    """Open an edge SQLite or SQLCipher connection with consistent pragmas."""
+    """Open an edge SQLite or SQLCipher connection with consistent eMMC-friendly pragmas."""
     resolved_path = Path(db_path)
     resolved_key = encryption_key or os.getenv("EDGE_DB_ENCRYPTION_KEY", "")
     if resolved_key:
@@ -210,6 +212,11 @@ def connect_edge_sqlite(
     conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
     if wal_mode:
         conn.execute("PRAGMA journal_mode = WAL")
+    sync_mode = str(synchronous or "NORMAL").strip().upper()
+    if sync_mode not in {"OFF", "NORMAL", "FULL", "EXTRA"}:
+        sync_mode = "NORMAL"
+    conn.execute(f"PRAGMA synchronous = {sync_mode}")
+    conn.execute("PRAGMA temp_store = MEMORY")
     if foreign_keys:
         conn.execute("PRAGMA foreign_keys = ON")
     return conn

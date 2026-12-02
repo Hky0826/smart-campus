@@ -1,6 +1,7 @@
 # sync/cloud_to_edge/cloud_sync_service.py
 
 import asyncio
+import hashlib
 import os
 import sys
 import base64
@@ -110,6 +111,7 @@ class DeltaSyncResponse(BaseModel):
     node_id: Optional[int] = None
     policy_version: Optional[str] = None
     policy_synced_at: Optional[str] = None
+    policy_unchanged: bool = False
     access_config: Optional[Dict[str, Any]] = None
 
 class DeactivateRequest(BaseModel):
@@ -130,7 +132,13 @@ class AbstractDownstreamHandler(ABC):
         pass
 
     @abstractmethod
-    def get_delta_updates(self, db: Session, last_synced_at: Optional[datetime.datetime], embedding_models: Optional[Set[str]] = None) -> Dict[str, Any]:
+    def get_delta_updates(
+        self,
+        db: Session,
+        last_synced_at: Optional[datetime.datetime],
+        embedding_models: Optional[Set[str]] = None,
+        known_policy_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
         pass
 
     @abstractmethod
@@ -458,7 +466,36 @@ class SQLAlchemyDownstreamHandler(AbstractDownstreamHandler):
             
         return None
 
-    def get_delta_updates(self, db: Session, last_synced_at: Optional[datetime.datetime], embedding_models: Optional[Set[str]] = None) -> Dict[str, Any]:
+    @staticmethod
+    def _compute_policy_version(
+        roles: List[RoleSyncResponse],
+        user_roles: List[UserRoleSyncResponse],
+        node_rbac: List[NodeRbacSyncResponse],
+        device_rbac: List[DeviceRbacSyncResponse],
+        node_user_access: List[NodeUserAccessSyncResponse],
+        device_user_access: List[DeviceUserAccessSyncResponse],
+    ) -> str:
+        """Compute a deterministic content hash for the complete authorization snapshot."""
+        canonical = {
+            "roles": sorted((r.role_id, r.role_name) for r in roles),
+            "user_roles": sorted((ur.user_id, ur.role_id) for ur in user_roles),
+            "node_rbac": sorted((nr.node_id, nr.role_id) for nr in node_rbac),
+            "device_rbac": sorted((dr.device_id, dr.role_id) for dr in device_rbac),
+            "node_user_access": sorted((nu.node_id, nu.user_id) for nu in node_user_access),
+            "device_user_access": sorted((du.device_id, du.user_id) for du in device_user_access),
+        }
+        digest = hashlib.sha256(
+            json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        return f"sha256:{digest[:32]}"
+
+    def get_delta_updates(
+        self,
+        db: Session,
+        last_synced_at: Optional[datetime.datetime],
+        embedding_models: Optional[Set[str]] = None,
+        known_policy_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Retrieves database entries changed since last_synced_at.
         If last_synced_at is None, retrieves full dataset.
@@ -487,7 +524,6 @@ class SQLAlchemyDownstreamHandler(AbstractDownstreamHandler):
         
         users_list = user_query.all()
         policy_synced_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        policy_version = policy_synced_at
         sync_users = []
         for u in users_list:
             embeddings_payload = []
@@ -594,6 +630,28 @@ class SQLAlchemyDownstreamHandler(AbstractDownstreamHandler):
         deleted_users_list = deleted_query.all()
         deleted_user_ids = [du.user_id for du in deleted_users_list]
 
+        policy_version = self._compute_policy_version(
+            sync_roles,
+            sync_user_roles,
+            sync_rbac,
+            sync_device_rbac,
+            sync_node_user_access,
+            sync_device_user_access,
+        )
+        policy_unchanged = bool(
+            known_policy_version
+            and known_policy_version == policy_version
+            and not sync_users
+            and not deleted_user_ids
+        )
+        if policy_unchanged:
+            sync_roles = []
+            sync_user_roles = []
+            sync_rbac = []
+            sync_device_rbac = []
+            sync_node_user_access = []
+            sync_device_user_access = []
+
         return {
             "users": sync_users,
             "roles": sync_roles,
@@ -607,6 +665,7 @@ class SQLAlchemyDownstreamHandler(AbstractDownstreamHandler):
             "node_id": None,
             "policy_version": policy_version,
             "policy_synced_at": policy_synced_at,
+            "policy_unchanged": policy_unchanged,
         }
 
     def deactivate_user_and_push(self, db: Session, user_id: int, background_tasks: BackgroundTasks) -> Dict[str, Any]:
@@ -746,7 +805,13 @@ def register_edge(registration: EdgeRegistration, db: Session = Depends(get_db),
     return handler.register_edge_node(db, registration)
 
 @router.get("/delta", response_model=DeltaSyncResponse)
-def get_deltas(last_synced_at: Optional[str] = None, module: Optional[str] = None, device: Device = Depends(require_signed_device_request), db: Session = Depends(get_db)):
+def get_deltas(
+    last_synced_at: Optional[str] = None,
+    module: Optional[str] = None,
+    known_policy_version: Optional[str] = None,
+    device: Device = Depends(require_signed_device_request),
+    db: Session = Depends(get_db),
+):
     """
     Retrieves database deltas (users, roles, permissions) modified since last_synced_at.
     Input format: ISO datetime string (e.g. 2026-06-10T00:00:00).
@@ -761,7 +826,12 @@ def get_deltas(last_synced_at: Optional[str] = None, module: Optional[str] = Non
     model_by_module = {"access_control": {"openvc_sface"}, "surveillance": {"arcface_r50"}, "edge": {"arcface_r50"}}
     if module is not None and module not in model_by_module:
         raise HTTPException(status_code=400, detail="module must be access_control, surveillance, or edge")
-    payload = handler.get_delta_updates(db, parsed_time, model_by_module.get(module))
+    payload = handler.get_delta_updates(
+        db,
+        parsed_time,
+        model_by_module.get(module),
+        known_policy_version=known_policy_version,
+    )
     payload["node_id"] = device.node_id
     if getattr(device, "access_config_json", None):
         try:
