@@ -17,6 +17,7 @@ import {
 import { cloudApi } from '../lib/cloudApi';
 import { useAuthSession } from '../providers/AuthProvider';
 import { StatusBadge } from '../components/ui/StatusBadge';
+import { LiveSecurityAlertsCard } from '../components/LiveSecurityAlertsCard';
 
 function KpiCard({ title, value, subtitle, icon: IconComp, accent = 'indigo', onClick }) {
   const accentMap = {
@@ -93,6 +94,8 @@ export function OverviewPage() {
           </span>
         </div>
       </div>
+
+      {canAccess('infra') && <LiveSecurityAlertsCard />}
 
       {/* KPI Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

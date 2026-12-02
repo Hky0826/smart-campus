@@ -435,6 +435,16 @@ def ingest_logs(req: IngestionRequest, device: Device = Depends(require_signed_d
         if log.user_id is not None and not db.query(User.user_id).filter(User.user_id == log.user_id).first():
             raise HTTPException(status_code=422, detail="Invalid authentication log")
     success_indices = handler.ingest_authentication_logs(db, req.logs)
+
+    try:
+        from app.services.security_alerts import security_alert_manager
+        security_alert_manager.process_auth_logs(
+            device_id=device.device_id,
+            device_name=device.device_name or device.device_id,
+            logs=req.logs,
+        )
+    except Exception:
+        logger.debug("Security alert hook skipped", exc_info=True)
     
     # Return verification handshake confirmation. 
     # If all logs in batch succeeded, return indices array.

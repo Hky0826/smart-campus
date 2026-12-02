@@ -634,6 +634,17 @@ def update_device_door_mode(
         result="success" if pushed else "queued",
         details={"mode": payload.mode, "reason": payload.reason, "pushed_over_ws": pushed},
     )
+    if payload.mode in {"LOCKDOWN", "EVACUATION_UNLOCK"}:
+        from app.services.security_alerts import security_alert_manager
+        security_alert_manager.emit(
+            event_type="EMERGENCY_OVERRIDE",
+            severity="CRITICAL",
+            title=f"Door {payload.mode.replace('_', ' ').title()}: {device.device_name}",
+            message=f"{actor} set {device.device_name} ({device.device_id}) to {payload.mode}.",
+            device_id=device.device_id,
+            device_name=device.device_name,
+            metadata={"mode": payload.mode, "actor": str(actor), "reason": payload.reason},
+        )
     return {
         "device_id": device.device_id,
         "door_mode": payload.mode,
@@ -712,6 +723,17 @@ def set_campus_emergency_door_mode(
             "queued_count": len(queued_ids),
         },
     )
+    if payload.mode in {"LOCKDOWN", "EVACUATION_UNLOCK"}:
+        from app.services.security_alerts import security_alert_manager
+        security_alert_manager.emit(
+            event_type="EMERGENCY_OVERRIDE",
+            severity="CRITICAL",
+            title=f"Campus-Wide {payload.mode.replace('_', ' ').title()}",
+            message=f"{actor} triggered {payload.mode} across {len(devices)} access-control doors ({len(pushed_ids)} pushed live).",
+            device_id="campus",
+            device_name="All Campus Doors",
+            metadata={"mode": payload.mode, "total_devices": len(devices), "pushed_count": len(pushed_ids)},
+        )
     return {
         "mode": payload.mode,
         "building_id": payload.building_id,
@@ -2160,3 +2182,37 @@ def get_emergency_muster_roll_call(
         "by_building": [{"building_name": k, "count": v} for k, v in sorted(by_building.items())],
         "occupants": occupants,
     }
+
+
+@router.get("/security-alerts")
+def list_security_alerts(
+    include_acknowledged: bool = Query(False),
+    offline_threshold_seconds: int = Query(180, ge=30, le=3600),
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    """Return active real-time security alerts (spoofing, repeated denials, emergency overrides, offline devices)."""
+    from app.services.security_alerts import security_alert_manager
+
+    security_alert_manager.check_offline_devices(db, offline_threshold_seconds=offline_threshold_seconds)
+    items = security_alert_manager.list_alerts(include_acknowledged=include_acknowledged)
+    unacked_count = sum(1 for item in items if not item.get("acknowledged"))
+    return {
+        "items": items,
+        "unacknowledged_count": unacked_count,
+    }
+
+
+@router.post("/security-alerts/{alert_id}/ack")
+def acknowledge_security_alert(
+    alert_id: str,
+    current_admin=Depends(verify_system_admin),
+):
+    """Acknowledge an active security alert."""
+    from app.services.security_alerts import security_alert_manager
+
+    actor = getattr(current_admin, "username", None) or getattr(current_admin, "email", None) or "admin"
+    updated = security_alert_manager.acknowledge(alert_id, actor=str(actor))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Security alert not found")
+    return updated
