@@ -49,6 +49,8 @@ try:
         is_device_ws_connected,
         push_rotate_secret_to_edge,
         push_access_config_to_edge,
+        push_remote_unlock_to_edge,
+        push_door_mode_to_edge,
     )
 except Exception:
     try:
@@ -57,12 +59,16 @@ except Exception:
             is_device_ws_connected,
             push_rotate_secret_to_edge,
             push_access_config_to_edge,
+            push_remote_unlock_to_edge,
+            push_door_mode_to_edge,
         )
     except Exception:
         push_sync_to_all_edges = None
         is_device_ws_connected = None
         push_rotate_secret_to_edge = None
         push_access_config_to_edge = None
+        push_remote_unlock_to_edge = None
+        push_door_mode_to_edge = None
 
 router = APIRouter(prefix="/infra", tags=["Infrastructure & Access Control"])
 
@@ -488,6 +494,229 @@ def update_device_access_config(
         "device_id": device.device_id,
         "access_config": config_dict,
         "pushed_over_ws": pushed_over_ws,
+    }
+
+
+def _record_door_audit(
+    db: Session,
+    *,
+    current_admin,
+    request: Request,
+    action: str,
+    target_type: str,
+    target_id: str,
+    result: str,
+    details: dict,
+) -> None:
+    try:
+        admin_id = getattr(current_admin, "admin_id", None)
+        if admin_id is None and isinstance(current_admin, dict):
+            admin_id = current_admin.get("admin_id")
+        db.add(
+            AdministratorAuditEvent(
+                admin_id=admin_id,
+                action=action,
+                target_type=target_type,
+                target_id=str(target_id),
+                result=result,
+                correlation_id=getattr(getattr(request, "state", None), "correlation_id", None),
+                source_ip=request.client.host if request and request.client else None,
+                details_json=json.dumps(details, separators=(",", ":")),
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
+@router.post("/devices/{device_id}/remote-unlock")
+def remote_unlock_device(
+    device_id: str,
+    payload: schemas.RemoteUnlockRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    """Send a live momentary remote unlock command to an online edge door controller."""
+    device = db.query(Device).filter_by(device_id=device_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+    actor = getattr(current_admin, "username", None) or getattr(current_admin, "email", None) or "admin"
+    pushed = (
+        bool(
+            push_remote_unlock_to_edge(
+                device.device_id,
+                duration_seconds=payload.duration_seconds,
+                force=payload.force,
+                reason=payload.reason,
+                actor=str(actor),
+            )
+        )
+        if callable(push_remote_unlock_to_edge)
+        else False
+    )
+    _record_door_audit(
+        db,
+        current_admin=current_admin,
+        request=request,
+        action="device.remote_unlock",
+        target_type="device",
+        target_id=device.device_id,
+        result="success" if pushed else "offline",
+        details={
+            "duration_seconds": payload.duration_seconds,
+            "force": payload.force,
+            "reason": payload.reason,
+            "pushed_over_ws": pushed,
+        },
+    )
+    if not pushed:
+        raise HTTPException(
+            status_code=503,
+            detail="Device is not currently connected over WebSocket; remote unlock could not be delivered.",
+        )
+    return {
+        "device_id": device.device_id,
+        "unlocked": True,
+        "duration_seconds": payload.duration_seconds,
+        "pushed_over_ws": True,
+    }
+
+
+@router.put("/devices/{device_id}/door-mode")
+def update_device_door_mode(
+    device_id: str,
+    payload: schemas.DoorModeUpdateRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    """Set and persist a door's operational mode (NORMAL, HOLD_OPEN, LOCKDOWN, EVACUATION_UNLOCK)."""
+    device = db.query(Device).filter_by(device_id=device_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+    saved = {}
+    if getattr(device, "access_config_json", None):
+        try:
+            saved = json.loads(device.access_config_json)
+        except Exception:
+            saved = {}
+    saved["door_mode"] = payload.mode
+    merged = schemas.AccessControlConfigSchema(**saved).model_dump()
+    device.access_config_json = json.dumps(merged, separators=(",", ":"))
+    db.commit()
+
+    actor = getattr(current_admin, "username", None) or getattr(current_admin, "email", None) or "admin"
+    pushed = (
+        bool(
+            push_door_mode_to_edge(
+                device.device_id,
+                payload.mode,
+                reason=payload.reason,
+                actor=str(actor),
+            )
+        )
+        if callable(push_door_mode_to_edge)
+        else False
+    )
+    if push_sync_to_all_edges and background_tasks and not pushed:
+        background_tasks.add_task(push_sync_to_all_edges)
+
+    _record_door_audit(
+        db,
+        current_admin=current_admin,
+        request=request,
+        action=f"device.door_mode.{payload.mode.lower()}",
+        target_type="device",
+        target_id=device.device_id,
+        result="success" if pushed else "queued",
+        details={"mode": payload.mode, "reason": payload.reason, "pushed_over_ws": pushed},
+    )
+    return {
+        "device_id": device.device_id,
+        "door_mode": payload.mode,
+        "pushed_over_ws": pushed,
+    }
+
+
+@router.post("/emergency/door-mode")
+def set_campus_emergency_door_mode(
+    payload: schemas.CampusEmergencyModeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    """Broadcast an emergency LOCKDOWN, EVACUATION_UNLOCK, or NORMAL restore across access-control doors."""
+    query = db.query(Device).filter(Device.is_active == True)  # noqa: E712
+    if payload.building_id is not None:
+        query = (
+            query.join(Node, Device.node_id == Node.node_id)
+            .join(Floorplan, Node.floorplan_id == Floorplan.floorplan_id)
+            .filter(Floorplan.building_id == payload.building_id)
+        )
+    devices = [
+        d for d in query.all()
+        if str(getattr(d, "device_type", "") or "").upper() != "SURVEILLANCE_CAM"
+    ]
+
+    actor = getattr(current_admin, "username", None) or getattr(current_admin, "email", None) or "admin"
+    pushed_ids: list[str] = []
+    queued_ids: list[str] = []
+
+    for device in devices:
+        saved = {}
+        if getattr(device, "access_config_json", None):
+            try:
+                saved = json.loads(device.access_config_json)
+            except Exception:
+                saved = {}
+        saved["door_mode"] = payload.mode
+        merged = schemas.AccessControlConfigSchema(**saved).model_dump()
+        device.access_config_json = json.dumps(merged, separators=(",", ":"))
+
+    db.commit()
+
+    for device in devices:
+        pushed = (
+            bool(
+                push_door_mode_to_edge(
+                    device.device_id,
+                    payload.mode,
+                    reason=payload.reason or f"campus_{payload.mode.lower()}",
+                    actor=str(actor),
+                )
+            )
+            if callable(push_door_mode_to_edge)
+            else False
+        )
+        if pushed:
+            pushed_ids.append(device.device_id)
+        else:
+            queued_ids.append(device.device_id)
+
+    _record_door_audit(
+        db,
+        current_admin=current_admin,
+        request=request,
+        action=f"campus.emergency.{payload.mode.lower()}",
+        target_type="building" if payload.building_id is not None else "campus",
+        target_id=str(payload.building_id) if payload.building_id is not None else "all",
+        result="success",
+        details={
+            "mode": payload.mode,
+            "reason": payload.reason,
+            "total_devices": len(devices),
+            "pushed_count": len(pushed_ids),
+            "queued_count": len(queued_ids),
+        },
+    )
+    return {
+        "mode": payload.mode,
+        "building_id": payload.building_id,
+        "total_devices": len(devices),
+        "pushed_over_ws": pushed_ids,
+        "queued_for_reconnect": queued_ids,
     }
 
 

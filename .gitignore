@@ -214,17 +214,17 @@ notes*.md
 todo*.md
 pytest.ini
 
-documents/
-casing_cad/
-hardware/
-edge/
-floorplan/
+/documents/
+/casing_cad/
+/hardware/
+/edge/
+/floorplan/
 graphify-out/
 scratch/
 presentation_assets/
 shitz/
 
-scripts/
+/scripts/
 !scripts/test_cloud_connections.py
 
 # ==============================================================================

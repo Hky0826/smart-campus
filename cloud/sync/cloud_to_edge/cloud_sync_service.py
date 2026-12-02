@@ -251,6 +251,45 @@ def push_access_config_to_edge(device_id: str, access_config: Dict[str, Any]) ->
     return _WS_REGISTRY.send_json_sync(device_id, {"type": "config_update", "access_config": access_config})
 
 
+def push_remote_unlock_to_edge(
+    device_id: str,
+    *,
+    duration_seconds: Optional[float] = None,
+    force: bool = False,
+    reason: str = "",
+    actor: str = "",
+) -> bool:
+    """Push a momentary remote door unlock command over an active WebSocket."""
+    payload: Dict[str, Any] = {
+        "type": "remote_unlock",
+        "force": bool(force),
+        "reason": str(reason or ""),
+        "actor": str(actor or ""),
+    }
+    if duration_seconds is not None:
+        payload["duration_seconds"] = float(duration_seconds)
+    return _WS_REGISTRY.send_json_sync(device_id, payload)
+
+
+def push_door_mode_to_edge(
+    device_id: str,
+    mode: str,
+    *,
+    reason: str = "",
+    actor: str = "",
+) -> bool:
+    """Push a door operational override mode (NORMAL, HOLD_OPEN, LOCKDOWN, EVACUATION_UNLOCK)."""
+    return _WS_REGISTRY.send_json_sync(
+        device_id,
+        {
+            "type": "set_door_mode",
+            "mode": str(mode).strip().upper(),
+            "reason": str(reason or ""),
+            "actor": str(actor or ""),
+        },
+    )
+
+
 def _authenticate_device_websocket(websocket: WebSocket, db: Session) -> Optional[Device]:
     device_id = websocket.headers.get(DEVICE_ID_HEADER)
     timestamp = websocket.headers.get(TIMESTAMP_HEADER)

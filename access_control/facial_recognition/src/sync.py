@@ -1246,6 +1246,15 @@ class DownstreamSyncWorker:
             if isinstance(remote_access_cfg, dict) and remote_access_cfg:
                 from .config import sync_access_config_overrides
                 applied, changed = sync_access_config_overrides(remote_access_cfg)
+                door_mode = remote_access_cfg.get("door_mode")
+                if door_mode:
+                    try:
+                        from .hardware.door_controller import get_door_controller
+                        ctrl = get_door_controller()
+                        if ctrl.mode.value != str(door_mode).strip().upper():
+                            ctrl.set_mode(str(door_mode), reason="cloud_sync_reconcile")
+                    except Exception:
+                        logger.debug("Failed to reconcile door_mode from delta sync", exc_info=True)
                 cb = getattr(self, "on_config_update", None)
                 if callable(cb) and changed:
                     cb(applied)
@@ -1572,12 +1581,52 @@ class EdgeWebSocketClient:
             try:
                 from .config import sync_access_config_overrides
                 applied, changed = sync_access_config_overrides(msg["access_config"])
+                door_mode = msg["access_config"].get("door_mode")
+                if door_mode:
+                    from .hardware.door_controller import get_door_controller
+                    get_door_controller().set_mode(str(door_mode), reason="cloud_config_sync")
                 cb = getattr(self, "_on_config_update", None)
                 if callable(cb) and changed:
                     cb(applied)
                 logger.info("Applied live cloud access_config update via WebSocket (%s keys, changed=%s)", len(applied), changed)
             except Exception:
                 logger.exception("WebSocket config_update handler failed")
+        elif msg_type == "remote_unlock":
+            try:
+                from .hardware.door_controller import get_door_controller
+                duration = msg.get("duration_seconds")
+                force = bool(msg.get("force", False))
+                actor = str(msg.get("actor") or "admin")
+                reason = str(msg.get("reason") or "remote_unlock")
+                unlocked = get_door_controller().unlock(
+                    duration=float(duration) if duration is not None else None,
+                    force=force,
+                )
+                logger.warning(
+                    "Remote unlock command executed (unlocked=%s, duration=%s, actor=%s, reason=%s)",
+                    unlocked,
+                    duration,
+                    actor,
+                    reason,
+                )
+            except Exception:
+                logger.exception("WebSocket remote_unlock handler failed")
+        elif msg_type == "set_door_mode" and msg.get("mode"):
+            try:
+                from .hardware.door_controller import get_door_controller
+                mode = str(msg["mode"]).strip().upper()
+                reason = str(msg.get("reason") or "")
+                actor = str(msg.get("actor") or "admin")
+                state = get_door_controller().set_mode(mode, reason=reason)
+                logger.warning(
+                    "Remote set_door_mode executed (mode=%s, state=%s, actor=%s, reason=%s)",
+                    state.get("mode"),
+                    state.get("state"),
+                    actor,
+                    reason,
+                )
+            except Exception:
+                logger.exception("WebSocket set_door_mode handler failed")
 
     def _run_loop(self) -> None:
         try:

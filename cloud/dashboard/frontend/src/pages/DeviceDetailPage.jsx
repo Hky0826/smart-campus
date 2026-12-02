@@ -7,6 +7,7 @@ import { useToast } from '../providers/ToastProvider';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { DevicePairingModal } from '../components/DevicePairingModal';
 import { AccessControlSettingsCard } from '../components/AccessControlSettingsCard';
+import { DoorControlCard } from '../components/DoorControlCard';
 
 export function DeviceDetailPage() {
   const { deviceId } = useParams();
@@ -245,6 +246,10 @@ export function DeviceDetailPage() {
           <div className="text-sm font-bold mt-2">{formatDateTime(dev.last_heartbeat)}</div>
         </div>
       </div>
+
+      {String(dev.device_type || '').toUpperCase() !== 'SURVEILLANCE_CAM' && (
+        <DoorControlCard deviceId={dev.device_id} wsConnected={dev.ws_connected} />
+      )}
 
       <AccessControlSettingsCard deviceId={dev.device_id} />
 

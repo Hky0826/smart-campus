@@ -22,6 +22,7 @@ jobs:
         run: |
           pytest -v \
             access_control/facial_recognition/tests/test_access_policy_security.py \
+            access_control/facial_recognition/tests/test_door_remote_control.py \
             access_control/facial_recognition/tests/test_sync_emmc_optimizations.py \
             access_control/facial_recognition/tests/test_prune_edge_storage.py \
             surveillance/tests/test_sync_emmc.py

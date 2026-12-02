@@ -118,6 +118,14 @@ class DoorState(str, enum.Enum):
     UNLOCKED = "UNLOCKED"
 
 
+class DoorMode(str, enum.Enum):
+    """Operational override mode for physical door control."""
+    NORMAL = "NORMAL"
+    HOLD_OPEN = "HOLD_OPEN"
+    LOCKDOWN = "LOCKDOWN"
+    EVACUATION_UNLOCK = "EVACUATION_UNLOCK"
+
+
 class DoorController:
     """Thread-safe controller for a relay-operated magnetic door lock.
 
@@ -151,6 +159,8 @@ class DoorController:
 
         self._lock = threading.Lock()
         self._state = DoorState.LOCKED
+        self._mode = DoorMode.NORMAL
+        self._mode_reason = ""
         self._unlock_until = 0.0
         self._unlock_count = 0
         self._timer: Optional[threading.Timer] = None
@@ -208,8 +218,13 @@ class DoorController:
             self.pin,
         )
 
-    def unlock(self, duration: Optional[float] = None) -> bool:
-        """Unlock the door for the given duration (or default), then auto-relock."""
+    def unlock(self, duration: Optional[float] = None, *, force: bool = False) -> bool:
+        """Unlock the door for the given duration (or default), then auto-relock.
+
+        Blocked while in ``LOCKDOWN`` mode unless ``force=True``.
+        In ``HOLD_OPEN`` or ``EVACUATION_UNLOCK`` modes, keeps the relay unlocked
+        without scheduling an auto-relock timer.
+        """
         dur = float(duration if duration is not None else self.default_duration)
         dur = max(0.05, dur)
 
@@ -218,19 +233,22 @@ class DoorController:
                 logger.debug("Door relay unlock requested, but relay is disabled")
                 return False
 
+            if self._mode == DoorMode.LOCKDOWN and not force:
+                logger.warning("Door unlock blocked: LOCKDOWN mode is active (reason=%s)", self._mode_reason or "unspecified")
+                return False
+
+            if self._mode in (DoorMode.HOLD_OPEN, DoorMode.EVACUATION_UNLOCK):
+                if self._state != DoorState.UNLOCKED:
+                    self._apply_unlock_relay()
+                return True
+
             now = time.monotonic()
             new_until = now + dur
             if new_until > self._unlock_until:
                 self._unlock_until = new_until
 
             if self._state != DoorState.UNLOCKED:
-                self._state = DoorState.UNLOCKED
-                self._unlock_count += 1
-                if self._device is not None:
-                    try:
-                        self._device.on()
-                    except Exception as exc:
-                        logger.error("Failed to activate relay on GPIO %d: %s", self.pin, exc)
+                self._apply_unlock_relay()
                 logger.info(">>> DOOR UNLOCKED on GPIO %d for %.1fs <<<", self.pin, dur)
 
             # Cancel existing timer and reschedule
@@ -246,9 +264,53 @@ class DoorController:
             self._timer.start()
             return True
 
+    def _apply_unlock_relay(self) -> None:
+        self._state = DoorState.UNLOCKED
+        self._unlock_count += 1
+        if self._device is not None:
+            try:
+                self._device.on()
+            except Exception as exc:
+                logger.error("Failed to activate relay on GPIO %d: %s", self.pin, exc)
+
+    def set_mode(self, mode: DoorMode | str, reason: str = "") -> dict[str, Any]:
+        """Set operational override mode (NORMAL, HOLD_OPEN, LOCKDOWN, EVACUATION_UNLOCK)."""
+        try:
+            resolved = mode if isinstance(mode, DoorMode) else DoorMode(str(mode).strip().upper())
+        except ValueError as exc:
+            raise ValueError(f"Unsupported door mode: {mode!r}") from exc
+
+        with self._lock:
+            self._mode = resolved
+            self._mode_reason = str(reason or "").strip()[:200]
+            # Cancel any pending momentary relock timer
+            self._timer_generation += 1
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+            if resolved in (DoorMode.HOLD_OPEN, DoorMode.EVACUATION_UNLOCK):
+                if self.enabled and self._state != DoorState.UNLOCKED:
+                    self._apply_unlock_relay()
+                self._unlock_until = 0.0
+                logger.warning(">>> DOOR MODE -> %s (reason=%s) <<<", resolved.value, self._mode_reason or "none")
+            elif resolved in (DoorMode.LOCKDOWN, DoorMode.NORMAL):
+                self._apply_lock()
+                logger.warning(">>> DOOR MODE -> %s (reason=%s) <<<", resolved.value, self._mode_reason or "none")
+
+        return self.get_state()
+
+    @property
+    def mode(self) -> DoorMode:
+        with self._lock:
+            return self._mode
+
     def _on_timer_expire(self, generation: Optional[int] = None) -> None:
         with self._lock:
             if generation is not None and generation != self._timer_generation:
+                return
+            if self._mode in (DoorMode.HOLD_OPEN, DoorMode.EVACUATION_UNLOCK):
+                self._timer = None
                 return
             now = time.monotonic()
             if now < self._unlock_until - 0.05:
@@ -302,6 +364,8 @@ class DoorController:
             remaining = max(0.0, self._unlock_until - now) if self._state == DoorState.UNLOCKED else 0.0
             return {
                 "state": self._state.value,
+                "mode": self._mode.value,
+                "mode_reason": self._mode_reason,
                 "is_unlocked": self._state == DoorState.UNLOCKED,
                 "is_simulated": self._is_simulated,
                 "enabled": self.enabled,

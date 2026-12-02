@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, Cpu, Eye, Plus, QrCode, Search, Trash2, X } from 'lucide-react';
+import { Activity, Cpu, Eye, Plus, QrCode, RotateCcw, Search, ShieldAlert, Siren, Trash2, X } from 'lucide-react';
 import { cloudApi, formatRelativeTime } from '../lib/cloudApi';
 import { isCorridorNode } from '../utils/nodeUtils';
 import { useToast } from '../providers/ToastProvider';
@@ -18,6 +18,8 @@ export function DevicesPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [pairingDetails, setPairingDetails] = useState(null);
+  const [emergencyConfirmMode, setEmergencyConfirmMode] = useState(null);
+  const [emergencyBusy, setEmergencyBusy] = useState(false);
 
   const [deviceName, setDeviceName] = useState('');
   const [deviceType, setDeviceType] = useState('ENTRY_GATE');
@@ -250,20 +252,79 @@ export function DevicesPage() {
     []
   );
 
+  const handleCampusEmergencyMode = async (mode) => {
+    setEmergencyBusy(true);
+    try {
+      const res = await cloudApi.post('/api/infra/emergency/door-mode', {
+        mode,
+        reason: `dashboard_campus_${mode.toLowerCase()}`,
+      });
+      toast.success(
+        `Campus door mode set to ${mode} (${res.pushed_over_ws?.length || 0}/${res.total_devices || 0} pushed live).`
+      );
+      queryClient.invalidateQueries({ queryKey: ['devices'] });
+    } catch (err) {
+      toast.error(err.message || 'Failed to broadcast emergency door mode.');
+    } finally {
+      setEmergencyBusy(false);
+      setEmergencyConfirmMode(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight">Edge Devices</h1>
         </div>
-        <button
-          type="button"
-          onClick={() => setCreateOpen(true)}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white"
-        >
-          <Plus className="w-4 h-4" /> Add Device
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={emergencyBusy}
+            onClick={() => setEmergencyConfirmMode('LOCKDOWN')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 disabled:opacity-50"
+          >
+            <ShieldAlert className="w-3.5 h-3.5" /> Lockdown All
+          </button>
+          <button
+            type="button"
+            disabled={emergencyBusy}
+            onClick={() => setEmergencyConfirmMode('EVACUATION_UNLOCK')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/20 disabled:opacity-50"
+          >
+            <Siren className="w-3.5 h-3.5" /> Evacuation Unlock
+          </button>
+          <button
+            type="button"
+            disabled={emergencyBusy}
+            onClick={() => handleCampusEmergencyMode('NORMAL')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Restore Normal
+          </button>
+          <button
+            type="button"
+            onClick={() => setCreateOpen(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white"
+          >
+            <Plus className="w-4 h-4" /> Add Device
+          </button>
+        </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(emergencyConfirmMode)}
+        title={emergencyConfirmMode === 'LOCKDOWN' ? 'Activate Campus-Wide Lockdown?' : 'Activate Campus-Wide Evacuation Unlock?'}
+        description={
+          emergencyConfirmMode === 'LOCKDOWN'
+            ? 'All active access-control doors will immediately lock and block biometric unlocks until manually restored to Normal.'
+            : 'All active access-control doors will immediately unlock and stay open continuously for emergency evacuation.'
+        }
+        confirmLabel={emergencyConfirmMode === 'LOCKDOWN' ? 'Lockdown All Doors' : 'Unlock All Doors'}
+        variant="danger"
+        onConfirm={() => emergencyConfirmMode && handleCampusEmergencyMode(emergencyConfirmMode)}
+        onCancel={() => setEmergencyConfirmMode(null)}
+      />
 
       <DevicePairingModal
         details={pairingDetails}

@@ -1,5 +1,5 @@
 from pydantic import BaseModel, ConfigDict, Field, EmailStr
-from typing import Optional, List, Any
+from typing import Optional, List, Any, Literal
 import datetime
 from enum import Enum
 
@@ -581,8 +581,26 @@ class AccessControlConfigSchema(BaseModel):
     door_relay_enabled: bool = True
     door_unlock_duration_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
     audio_enabled: bool = True
+    door_mode: Literal["NORMAL", "HOLD_OPEN", "LOCKDOWN", "EVACUATION_UNLOCK"] = "NORMAL"
     # Offline Policy Resilience (seconds before fail-closed when server unreachable; default 24h)
     policy_max_age_seconds: int = Field(default=86400, ge=60, le=604800)
+
+
+class RemoteUnlockRequest(BaseModel):
+    duration_seconds: Optional[float] = Field(default=None, ge=1.0, le=60.0)
+    force: bool = False
+    reason: str = Field(default="", max_length=200)
+
+
+class DoorModeUpdateRequest(BaseModel):
+    mode: Literal["NORMAL", "HOLD_OPEN", "LOCKDOWN", "EVACUATION_UNLOCK"]
+    reason: str = Field(default="", max_length=200)
+
+
+class CampusEmergencyModeRequest(BaseModel):
+    mode: Literal["NORMAL", "LOCKDOWN", "EVACUATION_UNLOCK"]
+    building_id: Optional[int] = None
+    reason: str = Field(default="", max_length=200)
 
     # Presence & Framing
     presence_activation_enabled: bool = True
