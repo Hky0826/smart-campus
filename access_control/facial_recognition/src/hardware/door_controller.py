@@ -126,6 +126,13 @@ class DoorMode(str, enum.Enum):
     EVACUATION_UNLOCK = "EVACUATION_UNLOCK"
 
 
+class DoorAlarmType(str, enum.Enum):
+    """Physical door and enclosure hardware alarm events."""
+    DOOR_FORCED_OPEN = "DOOR_FORCED_OPEN"
+    DOOR_HELD_OPEN = "DOOR_HELD_OPEN"
+    ENCLOSURE_TAMPER = "ENCLOSURE_TAMPER"
+
+
 class DoorController:
     """Thread-safe controller for a relay-operated magnetic door lock.
 
@@ -143,11 +150,15 @@ class DoorController:
         active_high: bool = False,
         enabled: bool = True,
         open_drain: Optional[bool] = None,
+        held_open_seconds: float = 30.0,
+        alarm_callback: Optional[Any] = None,
     ) -> None:
         self.pin = int(pin)
         self.default_duration = float(unlock_duration)
         self.active_high = bool(active_high)
         self.enabled = bool(enabled)
+        self.held_open_seconds = max(0.05, float(held_open_seconds))
+        self._alarm_callback = alarm_callback
         if open_drain is None:
             od_env = os.getenv("EDGE_DOOR_RELAY_OPEN_DRAIN")
             if od_env is not None:
@@ -165,6 +176,10 @@ class DoorController:
         self._unlock_count = 0
         self._timer: Optional[threading.Timer] = None
         self._timer_generation = 0
+        self._held_open_timer: Optional[threading.Timer] = None
+        self._door_contact_open = False
+        self._tamper_active = False
+        self._active_alarms: set[str] = set()
         self._device: Any = None
         self._is_simulated = False
 
@@ -353,6 +368,76 @@ class DoorController:
         logger.info(">>> DOOR LOCKED on GPIO %d <<<", self.pin)
         return True
 
+    def _emit_alarm(self, alarm: DoorAlarmType, details: Optional[dict[str, Any]] = None) -> None:
+        cb = self._alarm_callback
+        logger.warning("HARDWARE ALARM [%s]: %s", alarm.value, details or {})
+        if callable(cb):
+            try:
+                cb(alarm.value, dict(details or {}))
+            except Exception:
+                logger.exception("Door alarm callback failed for %s", alarm.value)
+
+    def handle_dps_change(self, is_open: bool) -> list[str]:
+        """Process Door Position Sensor (magnetic reed switch) open/close transition.
+
+        - Opening while relay is ``LOCKED`` triggers ``DOOR_FORCED_OPEN``.
+        - Remaining open longer than ``held_open_seconds`` (outside HOLD_OPEN /
+          EVACUATION_UNLOCK) triggers ``DOOR_HELD_OPEN``.
+        """
+        triggered: list[str] = []
+        with self._lock:
+            self._door_contact_open = bool(is_open)
+            if self._held_open_timer is not None:
+                self._held_open_timer.cancel()
+                self._held_open_timer = None
+
+            if not is_open:
+                self._active_alarms.discard(DoorAlarmType.DOOR_HELD_OPEN.value)
+                self._active_alarms.discard(DoorAlarmType.DOOR_FORCED_OPEN.value)
+                return triggered
+
+            if self._state == DoorState.LOCKED:
+                self._active_alarms.add(DoorAlarmType.DOOR_FORCED_OPEN.value)
+                triggered.append(DoorAlarmType.DOOR_FORCED_OPEN.value)
+
+            if self._mode not in (DoorMode.HOLD_OPEN, DoorMode.EVACUATION_UNLOCK):
+                self._held_open_timer = threading.Timer(self.held_open_seconds, self._on_held_open_timeout)
+                self._held_open_timer.daemon = True
+                self._held_open_timer.start()
+
+        for alarm_name in triggered:
+            self._emit_alarm(DoorAlarmType(alarm_name), {"door_state": self._state.value})
+        return triggered
+
+    def _on_held_open_timeout(self) -> None:
+        fire = False
+        with self._lock:
+            self._held_open_timer = None
+            if self._door_contact_open and self._mode not in (DoorMode.HOLD_OPEN, DoorMode.EVACUATION_UNLOCK):
+                self._active_alarms.add(DoorAlarmType.DOOR_HELD_OPEN.value)
+                fire = True
+        if fire:
+            self._emit_alarm(DoorAlarmType.DOOR_HELD_OPEN, {"held_open_seconds": self.held_open_seconds})
+
+    def handle_rex_press(self, duration: Optional[float] = None) -> bool:
+        """Process physical Request-to-Exit (REX) button press for safe life-safety egress."""
+        logger.info("REX button pressed on GPIO controller — unlocking door for safe egress")
+        return self.unlock(duration=duration, force=True)
+
+    def handle_tamper_trigger(self, tampered: bool) -> bool:
+        """Process enclosure tamper switch state change."""
+        fire = False
+        with self._lock:
+            self._tamper_active = bool(tampered)
+            if tampered:
+                self._active_alarms.add(DoorAlarmType.ENCLOSURE_TAMPER.value)
+                fire = True
+            else:
+                self._active_alarms.discard(DoorAlarmType.ENCLOSURE_TAMPER.value)
+        if fire:
+            self._emit_alarm(DoorAlarmType.ENCLOSURE_TAMPER, {"tamper_active": True})
+        return fire
+
     @property
     def is_unlocked(self) -> bool:
         with self._lock:
@@ -373,12 +458,18 @@ class DoorController:
                 "active_high": self.active_high,
                 "unlock_count": self._unlock_count,
                 "remaining_seconds": round(remaining, 2),
+                "door_contact_open": self._door_contact_open,
+                "tamper_active": self._tamper_active,
+                "active_alarms": sorted(self._active_alarms),
             }
 
     def cleanup(self) -> None:
         """Safely reset relay and release GPIO resources on shutdown."""
         self.lock()
         with self._lock:
+            if self._held_open_timer is not None:
+                self._held_open_timer.cancel()
+                self._held_open_timer = None
             if self._device is not None:
                 try:
                     self._device.close()

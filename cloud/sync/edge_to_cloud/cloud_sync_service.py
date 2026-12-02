@@ -482,3 +482,44 @@ def heartbeat(payload: HeartbeatPayload, device: Device = Depends(require_signed
     """
     bind_device_id(payload.device_id, device)
     return handler.register_heartbeat(db, payload)
+
+
+class EdgeSecurityEventRequest(BaseModel):
+    event_type: str = Field(..., min_length=3, max_length=64)
+    details: Dict[str, Any] = Field(default_factory=dict)
+
+
+@router.post("/security-event")
+def ingest_edge_security_event(
+    payload: EdgeSecurityEventRequest,
+    device: Device = Depends(require_signed_device_request),
+):
+    """Ingest a real-time hardware alarm (DOOR_FORCED_OPEN, DOOR_HELD_OPEN, ENCLOSURE_TAMPER) from an edge device."""
+    event_type = payload.event_type.strip().upper()
+    allowed_events = {
+        "DOOR_FORCED_OPEN": ("CRITICAL", "Door Forced Open"),
+        "DOOR_HELD_OPEN": ("HIGH", "Door Held Open"),
+        "ENCLOSURE_TAMPER": ("CRITICAL", "Enclosure Tamper Detected"),
+    }
+    if event_type not in allowed_events:
+        raise HTTPException(status_code=422, detail=f"Unsupported security event type: {event_type}")
+
+    severity, label = allowed_events[event_type]
+    from app.services.security_alerts import security_alert_manager
+
+    device_name = device.device_name or device.device_id
+    alert = security_alert_manager.emit(
+        event_type=event_type,
+        severity=severity,
+        title=f"{label}: {device_name}",
+        message=f"Hardware sensor reported {event_type} at {device_name} ({device.device_id}).",
+        device_id=device.device_id,
+        device_name=device_name,
+        metadata=payload.details,
+    )
+    return {
+        "accepted": True,
+        "event_type": event_type,
+        "alert_id": alert.alert_id if alert else None,
+        "deduplicated": alert is None,
+    }
