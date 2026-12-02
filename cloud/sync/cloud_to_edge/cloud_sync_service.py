@@ -290,6 +290,23 @@ def push_door_mode_to_edge(
     )
 
 
+def push_device_command_to_edge(
+    device_id: str,
+    command: str,
+    *,
+    actor: str = "",
+) -> bool:
+    """Push a remote fleet management command (force_sync, restart_service, reboot) over WebSocket."""
+    return _WS_REGISTRY.send_json_sync(
+        device_id,
+        {
+            "type": "device_command",
+            "command": str(command).strip().lower(),
+            "actor": str(actor or ""),
+        },
+    )
+
+
 def _authenticate_device_websocket(websocket: WebSocket, db: Session) -> Optional[Device]:
     device_id = websocket.headers.get(DEVICE_ID_HEADER)
     timestamp = websocket.headers.get(TIMESTAMP_HEADER)

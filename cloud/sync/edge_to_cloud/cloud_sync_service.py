@@ -469,6 +469,16 @@ def ingest_surveillance_logs(req: SurveillanceIngestionRequest, device: Device =
         if log.user_id is not None and not db.query(User.user_id).filter(User.user_id == log.user_id).first():
             raise HTTPException(status_code=422, detail="Invalid surveillance log")
     success_indices = handler.ingest_surveillance_logs(db, req.logs)
+    try:
+        from app.services.security_alerts import security_alert_manager
+        security_alert_manager.process_surveillance_logs(
+            db,
+            device_id=device.device_id,
+            device_name=device.device_name or device.device_id,
+            logs=req.logs,
+        )
+    except Exception:
+        logger.debug("Surveillance watchlist alert hook skipped", exc_info=True)
     return {
         "status": "processed",
         "processed_count": len(success_indices),

@@ -53,6 +53,7 @@ try:
         push_access_config_to_edge,
         push_remote_unlock_to_edge,
         push_door_mode_to_edge,
+        push_device_command_to_edge,
     )
 except Exception:
     try:
@@ -63,6 +64,7 @@ except Exception:
             push_access_config_to_edge,
             push_remote_unlock_to_edge,
             push_door_mode_to_edge,
+            push_device_command_to_edge,
         )
     except Exception:
         push_sync_to_all_edges = None
@@ -71,6 +73,7 @@ except Exception:
         push_access_config_to_edge = None
         push_remote_unlock_to_edge = None
         push_door_mode_to_edge = None
+        push_device_command_to_edge = None
 
 router = APIRouter(prefix="/infra", tags=["Infrastructure & Access Control"])
 
@@ -649,6 +652,46 @@ def update_device_door_mode(
         "device_id": device.device_id,
         "door_mode": payload.mode,
         "pushed_over_ws": pushed,
+    }
+
+
+@router.post("/devices/{device_id}/command")
+def send_device_command(
+    device_id: str,
+    payload: schemas.DeviceCommandRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_super_admin),
+):
+    """Send a remote fleet management command (force_sync, restart_service, reboot) to an online edge device."""
+    device = db.query(Device).filter_by(device_id=device_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+    actor = getattr(current_admin, "username", None) or getattr(current_admin, "email", None) or "super_admin"
+    pushed = (
+        bool(push_device_command_to_edge(device.device_id, payload.command, actor=str(actor)))
+        if callable(push_device_command_to_edge)
+        else False
+    )
+    _record_door_audit(
+        db,
+        current_admin=current_admin,
+        request=request,
+        action=f"device.command.{payload.command}",
+        target_type="device",
+        target_id=device.device_id,
+        result="success" if pushed else "offline",
+        details={"command": payload.command, "pushed_over_ws": pushed},
+    )
+    if not pushed:
+        raise HTTPException(
+            status_code=503,
+            detail="Device is not currently connected over WebSocket; command could not be delivered.",
+        )
+    return {
+        "device_id": device.device_id,
+        "command": payload.command,
+        "pushed_over_ws": True,
     }
 
 

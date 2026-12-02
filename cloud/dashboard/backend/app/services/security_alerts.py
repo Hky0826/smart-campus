@@ -32,6 +32,10 @@ _DEFAULT_COOLDOWNS_SEC: dict[str, float] = {
     "REPEATED_ACCESS_DENIED": 60.0,
     "EMERGENCY_OVERRIDE": 0.0,
     "DEVICE_OFFLINE": 300.0,
+    "WATCHLIST_SIGHTING": 60.0,
+    "DOOR_FORCED_OPEN": 15.0,
+    "DOOR_HELD_OPEN": 60.0,
+    "ENCLOSURE_TAMPER": 30.0,
 }
 
 _BURST_WINDOW_SEC = 300.0
@@ -185,6 +189,54 @@ class SecurityAlertManager:
                     if alert is not None:
                         emitted.append(alert)
 
+        return emitted
+
+    def process_surveillance_logs(
+        self,
+        db: Any,
+        *,
+        device_id: str,
+        device_name: str,
+        logs: Iterable[Any],
+    ) -> list[SecurityAlert]:
+        """Emit CRITICAL WATCHLIST_SIGHTING alerts if surveillance spots an inactive or watchlisted user."""
+        from app.models.models import User
+
+        raw_watchlist = os.getenv("SECURITY_WATCHLIST_USER_IDS", "")
+        watchlist_ids: set[int] = set()
+        for part in raw_watchlist.split(","):
+            part = part.strip()
+            if part.isdigit():
+                watchlist_ids.add(int(part))
+
+        recognized_user_ids = {
+            int(getattr(log, "user_id"))
+            for log in logs
+            if str(getattr(log, "recognition_status", "") or "").upper() == "RECOGNIZED"
+            and getattr(log, "user_id", None) is not None
+        }
+        if not recognized_user_ids:
+            return []
+
+        users = db.query(User).filter(User.user_id.in_(recognized_user_ids)).all()
+        emitted: list[SecurityAlert] = []
+        for u in users:
+            is_watchlisted = u.user_id in watchlist_ids
+            is_inactive = not bool(u.is_active)
+            if not (is_watchlisted or is_inactive):
+                continue
+            reason = "watchlisted user" if is_watchlisted else "deactivated/suspended account"
+            alert = self.emit(
+                event_type="WATCHLIST_SIGHTING",
+                severity="CRITICAL",
+                title=f"Watchlist Sighting at {device_name}: {u.full_name}",
+                message=f"Surveillance camera {device_name} ({device_id}) recognized {u.full_name} (#{u.user_id}, {reason}).",
+                device_id=f"{device_id}:user:{u.user_id}",
+                device_name=device_name,
+                metadata={"user_id": u.user_id, "reason": reason},
+            )
+            if alert is not None:
+                emitted.append(alert)
         return emitted
 
     def check_offline_devices(self, db: Any, offline_threshold_seconds: int = 180) -> list[SecurityAlert]:

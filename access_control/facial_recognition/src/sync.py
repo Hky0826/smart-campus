@@ -1627,6 +1627,24 @@ class EdgeWebSocketClient:
                 )
             except Exception:
                 logger.exception("WebSocket set_door_mode handler failed")
+        elif msg_type == "device_command" and msg.get("command"):
+            try:
+                cmd = str(msg["command"]).strip().lower()
+                actor = str(msg.get("actor") or "admin")
+                logger.warning("Remote device_command received: %s (actor=%s)", cmd, actor)
+                if cmd == "force_sync":
+                    threading.Thread(target=self._on_trigger_sync, daemon=True).start()
+                elif cmd == "restart_service":
+                    # Clean exit so systemd Restart=always brings the service back up cleanly
+                    threading.Timer(0.5, lambda: os._exit(0)).start()
+                elif cmd == "reboot":
+                    if os.getenv("EDGE_ALLOW_REMOTE_REBOOT", "false").strip().lower() in {"1", "true", "yes", "on"}:
+                        import subprocess
+                        threading.Timer(1.0, lambda: subprocess.Popen(["sudo", "reboot"])).start()
+                    else:
+                        logger.warning("Remote reboot ignored (set EDGE_ALLOW_REMOTE_REBOOT=true to enable)")
+            except Exception:
+                logger.exception("WebSocket device_command handler failed")
 
     def _run_loop(self) -> None:
         try:

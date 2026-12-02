@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowLeft, Cpu, KeyRound, Layers, Plus, QrCode, Search, Shield, UserPlus, X } from 'lucide-react';
+import { Activity, ArrowLeft, Cpu, KeyRound, Layers, Plus, QrCode, RefreshCw, RotateCw, Search, Shield, UserPlus, X } from 'lucide-react';
 import { cloudApi, formatDateTime } from '../lib/cloudApi';
 import { useToast } from '../providers/ToastProvider';
 import { StatusBadge } from '../components/ui/StatusBadge';
@@ -132,6 +132,15 @@ export function DeviceDetailPage() {
     }
   };
 
+  const handleDeviceCommand = async (command) => {
+    try {
+      await cloudApi.post(`/api/infra/devices/${dev.device_id}/command`, { command });
+      toast.success(`Sent '${command}' command live to ${dev.device_name}.`);
+    } catch (err) {
+      toast.error(err.message || `Failed to send '${command}' command.`);
+    }
+  };
+
   const handleIssuePairingCode = async () => {
     try {
       const res = await cloudApi.post(`/api/infra/devices/${dev.device_id}/pairing-code`, {});
@@ -209,6 +218,20 @@ export function DeviceDetailPage() {
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white"
           >
             <Activity className="w-3.5 h-3.5" /> Ping Health
+          </button>
+          <button
+            type="button"
+            onClick={() => handleDeviceCommand('force_sync')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Force Sync
+          </button>
+          <button
+            type="button"
+            onClick={() => handleDeviceCommand('restart_service')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+          >
+            <RotateCw className="w-3.5 h-3.5" /> Restart Service
           </button>
           <button
             type="button"

@@ -611,6 +611,10 @@ class CampusEmergencyModeRequest(BaseModel):
     building_id: Optional[int] = None
     reason: str = Field(default="", max_length=200)
 
+
+class DeviceCommandRequest(BaseModel):
+    command: Literal["force_sync", "restart_service", "reboot"]
+
     # Presence & Framing
     presence_activation_enabled: bool = True
     presence_dwell_seconds: float = Field(default=3.0, ge=0.5, le=10.0)
