@@ -268,6 +268,8 @@ class DownstreamSyncWorker:
         self.poll_interval = poll_interval_sec
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._last_synced_at: Optional[str] = None
+        self._has_persisted_sync_cursor: bool = False
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -320,9 +322,13 @@ class DownstreamSyncWorker:
 
     def perform_sync(self) -> None:
         params = {"module": "surveillance"}
-        last_sync = self.repository.get_last_sync_timestamp()
-        if last_sync:
-            params["last_synced_at"] = last_sync
+        if self._last_synced_at is None:
+            persisted = self.repository.get_last_sync_timestamp()
+            if persisted:
+                self._last_synced_at = persisted
+                self._has_persisted_sync_cursor = True
+        if self._last_synced_at:
+            params["last_synced_at"] = self._last_synced_at
 
         url = f"{self.cloud_url}/api/sync/downstream/delta"
         try:
@@ -339,15 +345,23 @@ class DownstreamSyncWorker:
                 return
 
             data = response.json()
-            self.repository.apply_delta(data.get("users", []))
+            users = data.get("users") or []
+            deleted_ids = data.get("deleted_user_ids") or []
+            has_changes = bool(users or deleted_ids)
 
-            deleted_ids = data.get("deleted_user_ids", [])
+            if users:
+                self.repository.apply_delta(users)
+
             if deleted_ids:
                 self.repository.delete_users_locally(deleted_ids)
 
             timestamp = data.get("timestamp")
             if timestamp:
-                self.repository.update_last_sync_timestamp(timestamp)
+                self._last_synced_at = str(timestamp)
+                # Avoid rewriting SQLite on idle polls when no users were added/updated/deleted.
+                if has_changes or not self._has_persisted_sync_cursor:
+                    self.repository.update_last_sync_timestamp(self._last_synced_at)
+                    self._has_persisted_sync_cursor = True
         except Exception:
             logger.exception("Downstream sync network failure")
 
