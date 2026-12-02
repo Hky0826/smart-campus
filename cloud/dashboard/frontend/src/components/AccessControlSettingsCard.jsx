@@ -18,6 +18,7 @@ const DEFAULTS = {
   door_relay_enabled: true,
   door_unlock_duration_seconds: 5.0,
   audio_enabled: true,
+  policy_max_age_seconds: 86400,
   presence_activation_enabled: true,
   presence_dwell_seconds: 3.0,
   presence_activation_cooldown_seconds: 5.0,
@@ -116,6 +117,7 @@ export function AccessControlSettingsCard({ deviceId }) {
       door_relay_enabled: DEFAULTS.door_relay_enabled,
       door_unlock_duration_seconds: DEFAULTS.door_unlock_duration_seconds,
       audio_enabled: DEFAULTS.audio_enabled,
+      policy_max_age_seconds: DEFAULTS.policy_max_age_seconds,
     }));
   };
 
@@ -154,7 +156,7 @@ export function AccessControlSettingsCard({ deviceId }) {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <NumberField
           label="Cosine Similarity Threshold"
           hint="Higher = stricter match (SFace default: 0.363)"
@@ -183,6 +185,15 @@ export function AccessControlSettingsCard({ deviceId }) {
           max={30.0}
           step={0.5}
           disabled={!form.door_relay_enabled}
+        />
+        <NumberField
+          label="Offline Grace Period (s)"
+          hint="Max offline policy age before fail-closed (default: 86400s / 24h)"
+          value={form.policy_max_age_seconds}
+          onChange={(v) => setField('policy_max_age_seconds', v)}
+          min={60}
+          max={604800}
+          step={60}
         />
       </div>
 

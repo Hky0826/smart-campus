@@ -199,3 +199,53 @@ def test_direct_user_access_and_device_user_override(monkeypatch):
         assert not denied_staff.allowed
         assert denied_staff.reason == "no_explicit_node_permission"
 
+
+def test_per_device_cloud_override_offline_grace_period(monkeypatch):
+    """Cloud-synced policy_max_age_seconds prevents 5-minute LAN outages from locking doors."""
+    import tempfile
+    from pathlib import Path
+    from access_control.facial_recognition.src import config as edge_config
+    from access_control.facial_recognition.src.face.database import DeviceUserRepository
+    from access_control.facial_recognition.src.sync import SQLiteEdgeDB
+
+    monkeypatch.delenv("EDGE_ACCESS_MAX_POLICY_AGE_SECONDS", raising=False)
+    monkeypatch.delenv("EDGE_ACCESS_POLICY_MAX_AGE_SECONDS", raising=False)
+
+    now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+    six_hours_ago = now - timedelta(hours=6)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "edge.db"
+        overrides_path = Path(tmp) / "access_config_overrides.json"
+        monkeypatch.setattr(edge_config, "ACCESS_CONFIG_OVERRIDES_PATH", overrides_path)
+
+        edge_db = SQLiteEdgeDB(db_path=db_path)
+        edge_db.save_users_delta([{"user_id": 10, "is_active": 1, "face_vector_b64": "AAAA"}])
+        edge_db.save_authorization_snapshot(
+            roles=[{"role_id": 2, "role_name": "STAFF"}],
+            user_roles=[{"user_id": 10, "role_id": 2}],
+            rbac=[{"node_id": 100, "role_id": 2}],
+            device_rbac=[{"device_id": "gate-01", "role_id": 2}],
+        )
+        edge_db.save_policy_metadata(
+            node_id=100,
+            policy_version="v5",
+            synced_at=six_hours_ago.isoformat(),
+            device_id="gate-01",
+        )
+        repo = DeviceUserRepository(db_path)
+
+        # Without override, 6h > 300s default -> fail closed
+        assert not repo.evaluate_access(user_id=10, node_id=100, now=now, device_id="gate-01").allowed
+
+        # With cloud-synced 24h (86400s) offline grace period -> allowed during 6h outage
+        edge_config.sync_access_config_overrides({"policy_max_age_seconds": 86400})
+        assert repo.evaluate_access(user_id=10, node_id=100, now=now, device_id="gate-01").allowed
+
+        # Beyond 24h -> still fails closed
+        after_25h = six_hours_ago + timedelta(hours=25)
+        expired = repo.evaluate_access(user_id=10, node_id=100, now=after_25h, device_id="gate-01")
+        assert not expired.allowed
+        assert expired.reason == "stale_policy"
+
+

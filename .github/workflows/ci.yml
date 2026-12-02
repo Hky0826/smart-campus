@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "fix/**", "feat/**"]
+  pull_request:
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest fastapi httpx pydantic[email] sqlalchemy pyjwt bcrypt cryptography passlib[bcrypt] python-dotenv requests numpy
+      - name: Run core access-policy, sync, and storage unit tests
+        run: |
+          pytest -v \
+            access_control/facial_recognition/tests/test_access_policy_security.py \
+            access_control/facial_recognition/tests/test_sync_emmc_optimizations.py \
+            access_control/facial_recognition/tests/test_prune_edge_storage.py \
+            surveillance/tests/test_sync_emmc.py
+      - name: Validate self-hosted production Docker Compose config
+        env:
+          MYSQL_ROOT_PASSWORD: ci-dummy-password
+          DB_PASSWORD: ci-dummy-password
+          REDIS_PASSWORD: ci-dummy-password
+          RABBITMQ_PASSWORD: ci-dummy-password
+          SERVER_DOMAIN: campus.local
+        run: docker compose -f docker-compose.prod.yml --profile proxy config --quiet
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloud/dashboard/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: cloud/dashboard/frontend/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run build

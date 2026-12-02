@@ -1,0 +1,19 @@
+[Unit]
+Description=Smart Campus Kiosk QML Touchscreen UI
+After=graphical-session.target kiosk-face-api.service pipewire.service
+Wants=kiosk-face-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=__INSTALL_DIR__/access_control/ui/access_control_gui
+EnvironmentFile=-__INSTALL_DIR__/access_control/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=QT_QPA_PLATFORM=wayland
+ExecStart=__INSTALL_DIR__/.venv/bin/python main.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target

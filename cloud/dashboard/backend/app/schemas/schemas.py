@@ -581,6 +581,8 @@ class AccessControlConfigSchema(BaseModel):
     door_relay_enabled: bool = True
     door_unlock_duration_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
     audio_enabled: bool = True
+    # Offline Policy Resilience (seconds before fail-closed when server unreachable; default 24h)
+    policy_max_age_seconds: int = Field(default=86400, ge=60, le=604800)
 
     # Presence & Framing
     presence_activation_enabled: bool = True

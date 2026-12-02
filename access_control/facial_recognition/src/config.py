@@ -159,6 +159,7 @@ _ALLOWED_ACCESS_OVERRIDE_KEYS: dict[str, type] = {
     "door_relay_enabled": bool,
     "door_unlock_duration_seconds": float,
     "audio_enabled": bool,
+    "policy_max_age_seconds": int,
     "presence_activation_enabled": bool,
     "presence_dwell_seconds": float,
     "presence_activation_cooldown_seconds": float,

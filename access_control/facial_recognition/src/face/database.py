@@ -261,7 +261,23 @@ class DeviceUserRepository:
                 ):
                     parsed_synced_at = lease_synced_at
 
-            max_age = configured_max_policy_age_seconds()
+            has_env_max_age = (
+                os.getenv("EDGE_ACCESS_MAX_POLICY_AGE_SECONDS") is not None
+                or os.getenv("EDGE_ACCESS_POLICY_MAX_AGE_SECONDS") is not None
+            )
+            if has_env_max_age:
+                max_age = configured_max_policy_age_seconds()
+            else:
+                from ..config import load_access_config_overrides
+                override_max_age = load_access_config_overrides().get("policy_max_age_seconds")
+                if override_max_age is not None:
+                    try:
+                        parsed_override = int(override_max_age)
+                        max_age = parsed_override if parsed_override > 0 else None
+                    except (TypeError, ValueError):
+                        max_age = None
+                else:
+                    max_age = configured_max_policy_age_seconds()
 
             return evaluate_access(
                 user_id=user_id, is_active=bool(row[0]), user_role_ids=user_roles,

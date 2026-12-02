@@ -141,10 +141,6 @@ export default function CampusMapPage() {
     }
   };
 
-  const activeFloorplanLabel = floorplanData.currentFloorplanId
-    ? `${floorplanData.editBuildingName} — Floor ${floorplanData.editFloorLevel}`
-    : '';
-
   const showRightInspector =
     Boolean(mapEditor.activeObj) || navigation.navPanelOpen || notifications.notifPanelOpen;
 

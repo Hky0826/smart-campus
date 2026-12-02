@@ -1,0 +1,21 @@
+[Unit]
+Description=Smart Campus Edge Facial Recognition & Access Control API
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__KIOSK_USER__
+WorkingDirectory=__INSTALL_DIR__/access_control/facial_recognition
+EnvironmentFile=-__INSTALL_DIR__/access_control/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__INSTALL_DIR__/.venv/bin/python -m uvicorn src.api.main:app --host 127.0.0.1 --port 8001
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=60
+StartLimitBurst=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
