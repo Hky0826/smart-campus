@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Self-Hosted Smart Campus Automated Backup Script (MySQL + runtime-data)
+# Native Self-Hosted Smart Campus Backup Script (MySQL + runtime-data, No Docker)
 # ==============================================================================
 # Example daily cron (02:30 AM):
 #   30 2 * * * /opt/smart-campus/deploy/scripts/backup_selfhosted.sh >> /var/log/smart-campus-backup.log 2>&1
@@ -8,9 +8,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ENV_FILE="${ENV_FILE:-${REPO_ROOT}/.env.production}"
-COMPOSE_FILE="${COMPOSE_FILE:-${REPO_ROOT}/docker-compose.prod.yml}"
-BACKUP_ROOT="${BACKUP_ROOT:-${REPO_ROOT}/backups}"
+ENV_FILE="${ENV_FILE:-/etc/smart-campus/production.env}"
+BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/smart-campus}"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 TARGET_DIR="${BACKUP_ROOT}/${TIMESTAMP}"
@@ -25,26 +24,29 @@ set -a
 source "${ENV_FILE}"
 set +a
 
+DB_HOST="${DB_HOST:-127.0.0.1}"
+DB_PORT="${DB_PORT:-3306}"
 DB_NAME="${DB_NAME:-biometric_rag_db}"
 DB_USER="${DB_USER:-smart_campus_app}"
+RUNTIME_DIR="${PRIVATE_STORAGE_ROOT:-${REPO_ROOT}/runtime-data}"
 
 mkdir -p "${TARGET_DIR}"
-echo "[$(date -u +%FT%TZ)] Starting backup to ${TARGET_DIR}"
+echo "[$(date -u +%FT%TZ)] Starting native backup to ${TARGET_DIR}"
 
-# 1. Consistent MySQL dump (single-transaction, routines, triggers)
-docker compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" exec -T mysql \
-    mysqldump \
+# 1. Consistent native MySQL dump (single-transaction, routines, triggers)
+MYSQL_PWD="${DB_PASSWORD}" mysqldump \
+    --host="${DB_HOST}" \
+    --port="${DB_PORT}" \
+    --user="${DB_USER}" \
     --single-transaction \
     --routines \
     --triggers \
     --quick \
-    -u"${DB_USER}" \
-    -p"${DB_PASSWORD}" \
     "${DB_NAME}" | gzip -9 > "${TARGET_DIR}/mysql_${DB_NAME}.sql.gz"
 
 # 2. Archive persistent runtime-data (floorplans, uploaded RAG docs, snapshots)
-if [[ -d "${REPO_ROOT}/runtime-data" ]]; then
-    tar -czf "${TARGET_DIR}/runtime-data.tar.gz" -C "${REPO_ROOT}" runtime-data
+if [[ -d "${RUNTIME_DIR}" ]]; then
+    tar -czf "${TARGET_DIR}/runtime-data.tar.gz" -C "$(dirname "${RUNTIME_DIR}")" "$(basename "${RUNTIME_DIR}")"
 fi
 
 # 3. Record SHA-256 checksums for restore integrity verification

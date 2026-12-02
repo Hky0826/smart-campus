@@ -28,15 +28,8 @@ jobs:
             access_control/facial_recognition/tests/test_prune_edge_storage.py \
             cloud/dashboard/backend/tests/test_compliance_exports.py \
             cloud/dashboard/backend/tests/test_security_alerts.py \
+            cloud/dashboard/backend/tests/test_biometric_retention.py \
             surveillance/tests/test_sync_emmc.py
-      - name: Validate self-hosted production Docker Compose config
-        env:
-          MYSQL_ROOT_PASSWORD: ci-dummy-password
-          DB_PASSWORD: ci-dummy-password
-          REDIS_PASSWORD: ci-dummy-password
-          RABBITMQ_PASSWORD: ci-dummy-password
-          SERVER_DOMAIN: campus.local
-        run: docker compose -f docker-compose.prod.yml --profile proxy config --quiet
 
   frontend-build:
     runs-on: ubuntu-latest

@@ -2216,3 +2216,24 @@ def acknowledge_security_alert(
     if not updated:
         raise HTTPException(status_code=404, detail="Security alert not found")
     return updated
+
+
+@router.post("/maintenance/biometric-retention")
+def trigger_biometric_retention(
+    dry_run: bool = Query(True),
+    snapshot_retention_days: int = Query(90, ge=1, le=3650),
+    visitor_grace_days: int = Query(7, ge=0, le=365),
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_super_admin),
+):
+    """Preview (dry_run=true) or execute PDPA biometric retention and aged snapshot purge."""
+    from app.services.biometric_retention import run_biometric_retention_purge
+
+    actor_user_id = getattr(current_admin, "user_id", None)
+    return run_biometric_retention_purge(
+        db,
+        snapshot_retention_days=snapshot_retention_days,
+        visitor_grace_days=visitor_grace_days,
+        dry_run=dry_run,
+        actor_user_id=actor_user_id,
+    )

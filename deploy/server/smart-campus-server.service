@@ -1,0 +1,23 @@
+[Unit]
+Description=Smart Campus Unified Server (FastAPI + React Dashboard + Sync + RAG)
+After=network-online.target mysql.service redis-server.service rabbitmq-server.service
+Wants=network-online.target mysql.service redis-server.service
+
+[Service]
+Type=simple
+User=__APP_USER__
+Group=__APP_USER__
+WorkingDirectory=__INSTALL_DIR__
+EnvironmentFile=/etc/smart-campus/production.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__INSTALL_DIR__/.venv/bin/python __INSTALL_DIR__/cloud/run_cloud_services.py
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

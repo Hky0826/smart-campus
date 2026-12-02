@@ -1,0 +1,13 @@
+[Unit]
+Description=Smart Campus Daily PDPA Biometric Retention & Snapshot Purge
+After=mysql.service
+
+[Service]
+Type=oneshot
+User=__APP_USER__
+Group=__APP_USER__
+WorkingDirectory=__INSTALL_DIR__
+EnvironmentFile=/etc/smart-campus/production.env
+ExecStart=__INSTALL_DIR__/.venv/bin/python __INSTALL_DIR__/cloud/dashboard/backend/scripts/run_biometric_retention.py
+StandardOutput=journal
+StandardError=journal

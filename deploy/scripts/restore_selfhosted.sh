@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Self-Hosted Smart Campus Restore Script (MySQL + runtime-data)
+# Native Self-Hosted Smart Campus Restore Script (MySQL + runtime-data, No Docker)
 # ==============================================================================
 # Usage:
-#   ./deploy/scripts/restore_selfhosted.sh /path/to/backups/20261202T023000Z
+#   sudo ./deploy/scripts/restore_selfhosted.sh /var/backups/smart-campus/20261202T023000Z
 # ==============================================================================
 set -euo pipefail
 
@@ -14,8 +14,7 @@ fi
 
 BACKUP_DIR="$1"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ENV_FILE="${ENV_FILE:-${REPO_ROOT}/.env.production}"
-COMPOSE_FILE="${COMPOSE_FILE:-${REPO_ROOT}/docker-compose.prod.yml}"
+ENV_FILE="${ENV_FILE:-/etc/smart-campus/production.env}"
 
 if [[ ! -d "${BACKUP_DIR}" ]]; then
     echo "[ERROR] Backup directory not found: ${BACKUP_DIR}" >&2
@@ -32,8 +31,11 @@ set -a
 source "${ENV_FILE}"
 set +a
 
+DB_HOST="${DB_HOST:-127.0.0.1}"
+DB_PORT="${DB_PORT:-3306}"
 DB_NAME="${DB_NAME:-biometric_rag_db}"
 DB_USER="${DB_USER:-smart_campus_app}"
+RUNTIME_DIR="${PRIVATE_STORAGE_ROOT:-${REPO_ROOT}/runtime-data}"
 SQL_ARCHIVE="${BACKUP_DIR}/mysql_${DB_NAME}.sql.gz"
 
 if [[ -f "${BACKUP_DIR}/SHA256SUMS" ]]; then
@@ -42,17 +44,21 @@ if [[ -f "${BACKUP_DIR}/SHA256SUMS" ]]; then
 fi
 
 if [[ -f "${SQL_ARCHIVE}" ]]; then
-    echo "[2/3] Restoring MySQL database '${DB_NAME}'..."
-    gunzip -c "${SQL_ARCHIVE}" | docker compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" exec -T mysql \
-        mysql -u"${DB_USER}" -p"${DB_PASSWORD}" "${DB_NAME}"
+    echo "[2/3] Restoring native MySQL database '${DB_NAME}'..."
+    gunzip -c "${SQL_ARCHIVE}" | MYSQL_PWD="${DB_PASSWORD}" mysql \
+        --host="${DB_HOST}" \
+        --port="${DB_PORT}" \
+        --user="${DB_USER}" \
+        "${DB_NAME}"
 else
     echo "[WARN] MySQL archive not found at ${SQL_ARCHIVE}" >&2
 fi
 
 if [[ -f "${BACKUP_DIR}/runtime-data.tar.gz" ]]; then
-    echo "[3/3] Restoring runtime-data..."
-    tar -xzf "${BACKUP_DIR}/runtime-data.tar.gz" -C "${REPO_ROOT}"
+    echo "[3/3] Restoring runtime-data to $(dirname "${RUNTIME_DIR}")..."
+    mkdir -p "$(dirname "${RUNTIME_DIR}")"
+    tar -xzf "${BACKUP_DIR}/runtime-data.tar.gz" -C "$(dirname "${RUNTIME_DIR}")"
 fi
 
-echo "Restore complete. Restart the server container to reload in-memory caches:"
-echo "  docker compose -f ${COMPOSE_FILE} --env-file ${ENV_FILE} restart server"
+echo "Restore complete. Restart the service to reload in-memory caches:"
+echo "  sudo systemctl restart smart-campus-server"
