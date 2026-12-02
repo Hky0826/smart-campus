@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, Cpu, Eye, Plus, QrCode, RotateCcw, Search, ShieldAlert, Siren, Trash2, X } from 'lucide-react';
+import { Activity, Cpu, Eye, Plus, QrCode, RotateCcw, Search, ShieldAlert, Siren, Trash2, Users, X } from 'lucide-react';
 import { cloudApi, formatRelativeTime } from '../lib/cloudApi';
 import { isCorridorNode } from '../utils/nodeUtils';
 import { useToast } from '../providers/ToastProvider';
@@ -9,6 +9,7 @@ import { DataTable } from '../components/ui/DataTable';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { DevicePairingModal } from '../components/DevicePairingModal';
+import { EmergencyMusterModal } from '../components/EmergencyMusterModal';
 
 export function DevicesPage() {
   const navigate = useNavigate();
@@ -20,6 +21,7 @@ export function DevicesPage() {
   const [pairingDetails, setPairingDetails] = useState(null);
   const [emergencyConfirmMode, setEmergencyConfirmMode] = useState(null);
   const [emergencyBusy, setEmergencyBusy] = useState(false);
+  const [musterOpen, setMusterOpen] = useState(false);
 
   const [deviceName, setDeviceName] = useState('');
   const [deviceType, setDeviceType] = useState('ENTRY_GATE');
@@ -280,6 +282,13 @@ export function DevicesPage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => setMusterOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50 dark:bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-500/20"
+          >
+            <Users className="w-3.5 h-3.5" /> Muster Roll-Call
+          </button>
+          <button
+            type="button"
             disabled={emergencyBusy}
             onClick={() => setEmergencyConfirmMode('LOCKDOWN')}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 disabled:opacity-50"
@@ -331,6 +340,8 @@ export function DevicesPage() {
         onClose={() => setPairingDetails(null)}
         onPaired={() => queryClient.invalidateQueries({ queryKey: ['devices'] })}
       />
+
+      <EmergencyMusterModal open={musterOpen} onClose={() => setMusterOpen(false)} />
 
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5">
         <div className="relative max-w-xs">

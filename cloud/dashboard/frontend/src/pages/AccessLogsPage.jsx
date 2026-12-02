@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, Calendar, Camera, Eye, Search, X } from 'lucide-react';
+import { Activity, Calendar, Camera, Download, Eye, Search, X } from 'lucide-react';
 import { cloudApi, formatDateTime } from '../lib/cloudApi';
 import { DataTable } from '../components/ui/DataTable';
 import { StatusBadge } from '../components/ui/StatusBadge';
@@ -354,25 +354,43 @@ export function AccessLogsPage() {
           )}
         </div>
 
-        <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 self-start sm:self-auto">
-          <button
-            type="button"
-            onClick={() => switchTab('auth')}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
-              activeTab === 'auth' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            <Activity className="w-3.5 h-3.5" /> Door Auth Logs
-          </button>
-          <button
-            type="button"
-            onClick={() => switchTab('surveillance')}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
-              activeTab === 'surveillance' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            <Eye className="w-3.5 h-3.5" /> Surveillance Logs
-          </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {activeTab === 'auth' && (
+            <a
+              href={`/api/infra/auth-logs/export.csv?${new URLSearchParams(
+                Object.entries({
+                  q: qParam,
+                  status,
+                  role_id: roleId,
+                  date_from: dateFrom,
+                  date_to: dateTo,
+                }).filter(([, v]) => Boolean(v) && v !== 'ALL')
+              ).toString()}`}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Download className="w-3.5 h-3.5" /> Export CSV
+            </a>
+          )}
+          <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
+            <button
+              type="button"
+              onClick={() => switchTab('auth')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                activeTab === 'auth' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" /> Door Auth Logs
+            </button>
+            <button
+              type="button"
+              onClick={() => switchTab('surveillance')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                activeTab === 'surveillance' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" /> Surveillance Logs
+            </button>
+          </div>
         </div>
       </div>
 

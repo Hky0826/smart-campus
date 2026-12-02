@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status, BackgroundTasks
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import joinedload, selectinload
@@ -9,7 +9,9 @@ from typing import List, Optional
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 import base64
+import csv
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -509,20 +511,19 @@ def _record_door_audit(
     details: dict,
 ) -> None:
     try:
-        admin_id = getattr(current_admin, "admin_id", None)
-        if admin_id is None and isinstance(current_admin, dict):
-            admin_id = current_admin.get("admin_id")
-        db.add(
-            AdministratorAuditEvent(
-                admin_id=admin_id,
-                action=action,
-                target_type=target_type,
-                target_id=str(target_id),
-                result=result,
-                correlation_id=getattr(getattr(request, "state", None), "correlation_id", None),
-                source_ip=request.client.host if request and request.client else None,
-                details_json=json.dumps(details, separators=(",", ":")),
-            )
+        actor_user_id = getattr(current_admin, "user_id", None)
+        if actor_user_id is None and isinstance(current_admin, dict):
+            actor_user_id = current_admin.get("user_id")
+        record_audit(
+            db,
+            actor_user_id=actor_user_id,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            result=result,
+            correlation_id=getattr(getattr(request, "state", None), "correlation_id", None),
+            source_ip=request.client.host if request and request.client else None,
+            details=details,
         )
         db.commit()
     except Exception:
@@ -1906,4 +1907,256 @@ def list_audit_events_paginated(
         "page": safe_page,
         "page_size": page_size,
         "total_pages": total_pages,
+    }
+
+
+def _csv_cell(value) -> str:
+    """Neutralize spreadsheet formula injection in exported CSV cells."""
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+def _build_csv_response(filename: str, headers: list[str], rows: list[list]) -> StreamingResponse:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow([_csv_cell(cell) for cell in row])
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/auth-logs/export.csv")
+def export_auth_logs_csv(
+    request: Request,
+    q: str = Query("", max_length=120),
+    status_filter: str = Query("ALL", alias="status"),
+    role_id: Optional[int] = Query(None),
+    device_id: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    """Export filtered authentication logs as a CSV compliance report (max 10,000 rows)."""
+    query = db.query(AuthenticationLog).options(
+        joinedload(AuthenticationLog.user).selectinload(User.roles).joinedload(UserRole.role),
+        joinedload(AuthenticationLog.device),
+    )
+    term = (q or "").strip()
+    if term:
+        pat = f"%{term}%"
+        query = query.outerjoin(AuthenticationLog.user).outerjoin(AuthenticationLog.device).filter(
+            or_(
+                User.email.ilike(pat),
+                User.given_name.ilike(pat),
+                User.family_name.ilike(pat),
+                AuthenticationLog.device_id.ilike(pat),
+                Device.device_name.ilike(pat),
+            )
+        )
+    if status_filter and status_filter.upper() != "ALL":
+        query = query.filter(AuthenticationLog.auth_status == status_filter.upper())
+    if role_id is not None:
+        query = query.filter(
+            exists().where(
+                (UserRole.user_id == AuthenticationLog.user_id) & (UserRole.role_id == role_id)
+            )
+        )
+    if device_id:
+        query = query.filter(AuthenticationLog.device_id == device_id)
+    if date_from:
+        try:
+            dt_from = datetime.fromisoformat(date_from)
+            if len(date_from) <= 10:
+                dt_from = dt_from - timedelta(hours=8)
+            query = query.filter(AuthenticationLog.timestamp >= dt_from)
+        except ValueError:
+            pass
+    if date_to:
+        try:
+            dt_to = datetime.fromisoformat(date_to)
+            if len(date_to) <= 10:
+                dt_to = dt_to + timedelta(days=1) - timedelta(hours=8)
+            query = query.filter(AuthenticationLog.timestamp <= dt_to)
+        except ValueError:
+            pass
+
+    logs = query.order_by(AuthenticationLog.timestamp.desc()).limit(10000).all()
+    _record_door_audit(
+        db,
+        current_admin=current_admin,
+        request=request,
+        action="auth_logs.export_csv",
+        target_type="auth_log",
+        target_id="bulk",
+        result="success",
+        details={"row_count": len(logs), "status": status_filter},
+    )
+    rows = [
+        [
+            r.log_id,
+            r.timestamp.isoformat() if r.timestamp else "",
+            r.auth_status,
+            r.user_id or "",
+            r.user.full_name if r.user else "Unknown",
+            r.user.email if r.user else "",
+            ", ".join(ur.role.role_name for ur in (r.user.roles if r.user else []) if ur.role),
+            r.device_id,
+            r.device.device_name if r.device else r.device_id,
+            round(float(r.confidence_score), 4) if r.confidence_score is not None else "",
+        ]
+        for r in logs
+    ]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ")
+    return _build_csv_response(
+        f"access_logs_{stamp}.csv",
+        ["log_id", "timestamp_utc", "status", "user_id", "full_name", "email", "roles", "device_id", "device_name", "confidence"],
+        rows,
+    )
+
+
+@router.get("/audit-events/export.csv")
+def export_audit_events_csv(
+    request: Request,
+    q: str = Query("", max_length=120),
+    target_type: str = Query("ALL"),
+    result: str = Query("ALL"),
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_super_admin),
+):
+    """Export filtered administrator audit events as a CSV compliance report (max 10,000 rows)."""
+    query = db.query(AdministratorAuditEvent)
+    term = (q or "").strip()
+    if term:
+        pat = f"%{term}%"
+        query = query.filter(
+            or_(
+                AdministratorAuditEvent.action.ilike(pat),
+                AdministratorAuditEvent.target_type.ilike(pat),
+                AdministratorAuditEvent.target_id.ilike(pat),
+                AdministratorAuditEvent.source_ip.ilike(pat),
+            )
+        )
+    if target_type and target_type.upper() != "ALL":
+        query = query.filter(AdministratorAuditEvent.target_type == target_type)
+    if result and result.upper() != "ALL":
+        query = query.filter(AdministratorAuditEvent.result == result.lower())
+
+    events = query.order_by(AdministratorAuditEvent.created_at.desc()).limit(10000).all()
+    actor_ids = {e.actor_user_id for e in events if e.actor_user_id is not None}
+    actors = {
+        u.user_id: {"full_name": u.full_name, "email": u.email}
+        for u in (db.query(User).filter(User.user_id.in_(actor_ids)).all() if actor_ids else [])
+    }
+    rows = [
+        [
+            e.event_id,
+            e.created_at.isoformat() if e.created_at else "",
+            actors.get(e.actor_user_id, {}).get("full_name", "System"),
+            actors.get(e.actor_user_id, {}).get("email", ""),
+            e.action,
+            e.target_type,
+            e.target_id or "",
+            e.result,
+            e.source_ip or "",
+            json.dumps(e.details or {}, separators=(",", ":")),
+        ]
+        for e in events
+    ]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ")
+    return _build_csv_response(
+        f"audit_trail_{stamp}.csv",
+        ["event_id", "created_at_utc", "actor_name", "actor_email", "action", "target_type", "target_id", "result", "source_ip", "details"],
+        rows,
+    )
+
+
+@router.get("/emergency/muster")
+def get_emergency_muster_roll_call(
+    building_id: Optional[int] = Query(None),
+    since_hours: int = Query(12, ge=1, le=168),
+    export_format: str = Query("json", alias="format"),
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    """Emergency Muster Roll-Call: list active users last seen inside campus buildings within `since_hours`."""
+    cutoff = datetime.utcnow() - timedelta(hours=since_hours)
+    query = (
+        db.query(User)
+        .options(
+            joinedload(User.location).joinedload(Node.floorplan).joinedload(Floorplan.building),
+            selectinload(User.roles).joinedload(UserRole.role),
+        )
+        .filter(
+            User.is_active == True,  # noqa: E712
+            User.last_known_location.isnot(None),
+            User.last_seen.isnot(None),
+            User.last_seen >= cutoff,
+        )
+    )
+    if building_id is not None:
+        query = (
+            query.join(Node, User.last_known_location == Node.node_id)
+            .join(Floorplan, Node.floorplan_id == Floorplan.floorplan_id)
+            .filter(Floorplan.building_id == building_id)
+        )
+
+    users = query.order_by(User.last_seen.desc(), User.user_id.asc()).all()
+    by_building: dict[str, int] = {}
+    occupants = []
+    for u in users:
+        node = u.location
+        fp = node.floorplan if node is not None else None
+        bldg = fp.building if fp is not None else None
+        bldg_name = bldg.building_name if bldg is not None else "Unassigned"
+        by_building[bldg_name] = by_building.get(bldg_name, 0) + 1
+        occupants.append(
+            {
+                "user_id": u.user_id,
+                "full_name": u.full_name,
+                "email": u.email,
+                "roles": [ur.role.role_name for ur in (u.roles or []) if ur.role],
+                "building_id": bldg.building_id if bldg is not None else None,
+                "building_name": bldg_name,
+                "floor_level": fp.floor_level if fp is not None else None,
+                "room_label": node.room_label if node is not None else "",
+                "last_seen": u.last_seen.isoformat() if u.last_seen else None,
+            }
+        )
+
+    if export_format.lower() == "csv":
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ")
+        rows = [
+            [
+                o["user_id"],
+                o["full_name"],
+                o["email"],
+                ", ".join(o["roles"]),
+                o["building_name"],
+                o["floor_level"] if o["floor_level"] is not None else "",
+                o["room_label"],
+                o["last_seen"] or "",
+            ]
+            for o in occupants
+        ]
+        return _build_csv_response(
+            f"emergency_muster_{stamp}.csv",
+            ["user_id", "full_name", "email", "roles", "building", "floor", "room_label", "last_seen_utc"],
+            rows,
+        )
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "since_hours": since_hours,
+        "building_id": building_id,
+        "total_present": len(occupants),
+        "by_building": [{"building_name": k, "count": v} for k, v in sorted(by_building.items())],
+        "occupants": occupants,
     }
