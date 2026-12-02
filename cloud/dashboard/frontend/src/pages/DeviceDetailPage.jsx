@@ -8,6 +8,7 @@ import { StatusBadge } from '../components/ui/StatusBadge';
 import { DevicePairingModal } from '../components/DevicePairingModal';
 import { AccessControlSettingsCard } from '../components/AccessControlSettingsCard';
 import { DoorControlCard } from '../components/DoorControlCard';
+import { AccessScheduleCard } from '../components/AccessScheduleCard';
 
 export function DeviceDetailPage() {
   const { deviceId } = useParams();
@@ -248,7 +249,10 @@ export function DeviceDetailPage() {
       </div>
 
       {String(dev.device_type || '').toUpperCase() !== 'SURVEILLANCE_CAM' && (
-        <DoorControlCard deviceId={dev.device_id} wsConnected={dev.ws_connected} />
+        <>
+          <DoorControlCard deviceId={dev.device_id} wsConnected={dev.ws_connected} />
+          <AccessScheduleCard deviceId={dev.device_id} roles={roles} />
+        </>
       )}
 
       <AccessControlSettingsCard deviceId={dev.device_id} />

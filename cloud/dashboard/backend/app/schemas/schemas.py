@@ -585,6 +585,15 @@ class AccessControlConfigSchema(BaseModel):
     # Offline Policy Resilience (seconds before fail-closed when server unreachable; default 24h)
     policy_max_age_seconds: int = Field(default=86400, ge=60, le=604800)
 
+    # Time-Based Access Schedule & Holiday Calendar (evaluated offline at edge)
+    schedule_enabled: bool = False
+    schedule_timezone: str = Field(default="Asia/Kuala_Lumpur", min_length=1, max_length=64)
+    schedule_days: List[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4])
+    schedule_start_time: str = Field(default="08:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    schedule_end_time: str = Field(default="18:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    schedule_holidays: List[str] = Field(default_factory=list)
+    schedule_exempt_role_ids: List[int] = Field(default_factory=lambda: [1])
+
 
 class RemoteUnlockRequest(BaseModel):
     duration_seconds: Optional[float] = Field(default=None, ge=1.0, le=60.0)

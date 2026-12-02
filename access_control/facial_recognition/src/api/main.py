@@ -130,7 +130,12 @@ def runtime_config() -> RuntimeConfig:
 
 @lru_cache(maxsize=1)
 def access_config() -> AccessControlConfig:
-    overrides = load_access_config_overrides()
+    from dataclasses import fields as dataclass_fields
+
+    valid_field_names = {f.name for f in dataclass_fields(AccessControlConfig)}
+    overrides = {
+        k: v for k, v in load_access_config_overrides().items() if k in valid_field_names
+    }
     return AccessControlConfig(
         sync_cloud_url=os.getenv("EDGE_SYNC_CLOUD_URL", default_cloud_url()),
         sync_device_id=os.getenv("EDGE_SYNC_DEVICE_ID", "entry-gate-01"),

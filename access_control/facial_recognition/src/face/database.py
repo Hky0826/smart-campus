@@ -261,6 +261,9 @@ class DeviceUserRepository:
                 ):
                     parsed_synced_at = lease_synced_at
 
+            from ..config import load_access_config_overrides
+            config_overrides = load_access_config_overrides()
+
             has_env_max_age = (
                 os.getenv("EDGE_ACCESS_MAX_POLICY_AGE_SECONDS") is not None
                 or os.getenv("EDGE_ACCESS_POLICY_MAX_AGE_SECONDS") is not None
@@ -268,8 +271,7 @@ class DeviceUserRepository:
             if has_env_max_age:
                 max_age = configured_max_policy_age_seconds()
             else:
-                from ..config import load_access_config_overrides
-                override_max_age = load_access_config_overrides().get("policy_max_age_seconds")
+                override_max_age = config_overrides.get("policy_max_age_seconds")
                 if override_max_age is not None:
                     try:
                         parsed_override = int(override_max_age)
@@ -279,6 +281,20 @@ class DeviceUserRepository:
                 else:
                     max_age = configured_max_policy_age_seconds()
 
+            schedule_config = (
+                {
+                    "schedule_enabled": bool(config_overrides.get("schedule_enabled", False)),
+                    "schedule_timezone": config_overrides.get("schedule_timezone", "Asia/Kuala_Lumpur"),
+                    "schedule_days": config_overrides.get("schedule_days", [0, 1, 2, 3, 4]),
+                    "schedule_start_time": config_overrides.get("schedule_start_time", "08:00"),
+                    "schedule_end_time": config_overrides.get("schedule_end_time", "18:00"),
+                    "schedule_holidays": config_overrides.get("schedule_holidays", []),
+                    "schedule_exempt_role_ids": config_overrides.get("schedule_exempt_role_ids", [1]),
+                }
+                if config_overrides.get("schedule_enabled")
+                else None
+            )
+
             return evaluate_access(
                 user_id=user_id, is_active=bool(row[0]), user_role_ids=user_roles,
                 allowed_role_ids=allowed_roles, allowed_user_ids=allowed_users,
@@ -286,6 +302,7 @@ class DeviceUserRepository:
                 policy_version=policy_version, policy_synced_at=parsed_synced_at,
                 now=now, visitor_start=parse(row[1]), visitor_expiry=parse(row[2]),
                 max_age_seconds=max_age,
+                schedule_config=schedule_config,
             )
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
             logger.warning("Local authorization snapshot unavailable: %s", type(exc).__name__)

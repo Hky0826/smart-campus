@@ -160,6 +160,14 @@ _ALLOWED_ACCESS_OVERRIDE_KEYS: dict[str, type] = {
     "door_unlock_duration_seconds": float,
     "audio_enabled": bool,
     "policy_max_age_seconds": int,
+    "door_mode": str,
+    "schedule_enabled": bool,
+    "schedule_timezone": str,
+    "schedule_days": list,
+    "schedule_start_time": str,
+    "schedule_end_time": str,
+    "schedule_holidays": list,
+    "schedule_exempt_role_ids": list,
     "presence_activation_enabled": bool,
     "presence_dwell_seconds": float,
     "presence_activation_cooldown_seconds": float,
@@ -167,6 +175,22 @@ _ALLOWED_ACCESS_OVERRIDE_KEYS: dict[str, type] = {
     "frontal_face_threshold": float,
     "frontal_pitch_threshold": float,
 }
+
+
+def _coerce_override_value(key: str, expected_type: type, val: object) -> object:
+    if expected_type is bool:
+        return bool(val)
+    if expected_type is int:
+        return int(val)
+    if expected_type is str:
+        return str(val).strip()
+    if expected_type is list:
+        if not isinstance(val, list):
+            return []
+        if key in {"schedule_days", "schedule_exempt_role_ids"}:
+            return [int(item) for item in val]
+        return [str(item).strip() for item in val if str(item).strip()]
+    return float(val)
 
 
 def load_access_config_overrides() -> dict[str, object]:
@@ -184,13 +208,7 @@ def load_access_config_overrides() -> dict[str, object]:
         for key, expected_type in _ALLOWED_ACCESS_OVERRIDE_KEYS.items():
             if key not in raw or raw[key] is None:
                 continue
-            val = raw[key]
-            if expected_type is bool:
-                cleaned[key] = bool(val)
-            elif expected_type is int:
-                cleaned[key] = int(val)
-            else:
-                cleaned[key] = float(val)
+            cleaned[key] = _coerce_override_value(key, expected_type, raw[key])
         return cleaned
     except Exception:
         return {}
@@ -208,13 +226,7 @@ def sync_access_config_overrides(overrides: dict[str, object]) -> tuple[dict[str
     for key, expected_type in _ALLOWED_ACCESS_OVERRIDE_KEYS.items():
         if key not in overrides or overrides[key] is None:
             continue
-        val = overrides[key]
-        if expected_type is bool:
-            cleaned[key] = bool(val)
-        elif expected_type is int:
-            cleaned[key] = int(val)
-        else:
-            cleaned[key] = float(val)
+        cleaned[key] = _coerce_override_value(key, expected_type, overrides[key])
 
     serialized = json.dumps(cleaned, indent=2, sort_keys=True)
     path = ACCESS_CONFIG_OVERRIDES_PATH.expanduser()
