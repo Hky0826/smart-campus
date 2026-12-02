@@ -168,6 +168,7 @@ _ALLOWED_ACCESS_OVERRIDE_KEYS: dict[str, type] = {
     "schedule_end_time": str,
     "schedule_holidays": list,
     "schedule_exempt_role_ids": list,
+    "qr_pass_signing_key": str,
     "presence_activation_enabled": bool,
     "presence_dwell_seconds": float,
     "presence_activation_cooldown_seconds": float,

@@ -876,7 +876,15 @@ def get_deltas(
         try:
             payload["access_config"] = json.loads(device.access_config_json)
         except Exception:
-            payload["access_config"] = None
+            payload["access_config"] = {}
+    else:
+        payload["access_config"] = {}
+    try:
+        from app.core.qr_pass import get_qr_pass_signing_key
+        if isinstance(payload["access_config"], dict):
+            payload["access_config"]["qr_pass_signing_key"] = get_qr_pass_signing_key()
+    except Exception:
+        pass
     return payload
 
 @router.post("/deactivate")

@@ -752,3 +752,68 @@ def chatbot_chat(
             status_code=500,
             detail="An unexpected error occurred while contacting the chatbot service.",
         )
+
+
+class QrPassVerifyRequest(BaseModel):
+    qr_token: str = Field(..., min_length=10, max_length=2048)
+
+
+@app.post("/api/access/verify-qr-pass")
+def verify_qr_pass_endpoint(body: QrPassVerifyRequest) -> dict:
+    """Verify a signed SCQR1 temporary QR Access Pass offline and unlock the door if permitted."""
+    from ..hardware.door_controller import DoorMode, get_door_controller
+    from ..qr_pass import verify_qr_access_pass
+
+    config = access_config()
+    overrides = load_access_config_overrides()
+    signing_key = (
+        os.getenv("EDGE_QR_PASS_SECRET", "").strip()
+        or str(overrides.get("qr_pass_signing_key") or "").strip()
+    )
+
+    result = verify_qr_access_pass(
+        body.qr_token,
+        signing_key,
+        current_node_id=config.node_id,
+    )
+    if not result.valid:
+        return {
+            "access_granted": False,
+            "reason": result.reason,
+            "user_id": result.user_id,
+            "display_name": result.display_name,
+        }
+
+    door = get_door_controller()
+    if door.mode == DoorMode.LOCKDOWN:
+        return {
+            "access_granted": False,
+            "reason": "door_lockdown_active",
+            "user_id": result.user_id,
+            "display_name": result.display_name,
+        }
+
+    unlocked = door.unlock()
+    try:
+        edge_db = SQLiteEdgeDB(config.database_path, encryption_key=config.database_encryption_key)
+        edge_db.buffer_auth_log(
+            user_id=result.user_id,
+            device_id=config.sync_device_id,
+            auth_status="SUCCESS" if unlocked else "FAILED",
+            confidence_score=1.0,
+            face_count=0,
+            reason=f"qr_pass:{result.pass_id}",
+            spoofing_checked=False,
+            spoofing_passed=True,
+        )
+    except Exception:
+        logger.debug("Failed to buffer QR pass auth log", exc_info=True)
+
+    return {
+        "access_granted": bool(unlocked),
+        "reason": "qr_pass_granted" if unlocked else "door_relay_unavailable",
+        "user_id": result.user_id,
+        "display_name": result.display_name,
+        "pass_id": result.pass_id,
+        "expires_at": result.expires_at,
+    }

@@ -12,6 +12,7 @@ import {
   KeyRound,
   Lock,
   Plus,
+  QrCode,
   ScanFace,
   Trash2,
   User,
@@ -23,6 +24,7 @@ import { StatusBadge } from '../components/ui/StatusBadge';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { UserFormModal } from '../components/users/UserFormModal';
 import { FaceEnrollModal } from '../components/users/FaceEnrollModal';
+import { UserQrPassModal } from '../components/users/UserQrPassModal';
 
 function InfoTile({ label, value, mono = false }) {
   return (
@@ -43,6 +45,7 @@ export function UserDetailPage() {
 
   const [tab, setTab] = useState('profile');
   const [editOpen, setEditOpen] = useState(false);
+  const [qrPassOpen, setQrPassOpen] = useState(false);
   const [faceOpen, setFaceOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [attachModalOpen, setAttachModalOpen] = useState(false);
@@ -322,6 +325,14 @@ export function UserDetailPage() {
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white"
             >
               <ScanFace className="w-3.5 h-3.5" /> Manage Face ID
+            </button>
+            <button
+              type="button"
+              disabled={!u.is_active}
+              onClick={() => setQrPassOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50 dark:bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 disabled:opacity-40"
+            >
+              <QrCode className="w-3.5 h-3.5" /> QR Pass
             </button>
             <button
               type="button"
@@ -987,6 +998,8 @@ export function UserDetailPage() {
           </div>
         </div>
       )}
+
+      <UserQrPassModal open={qrPassOpen} user={u} onClose={() => setQrPassOpen(false)} />
 
       <ConfirmDialog
         open={Boolean(removeProfileTarget)}

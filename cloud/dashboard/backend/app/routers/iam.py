@@ -1184,6 +1184,59 @@ def bulk_delete_users(
     return {"detail": f"Deleted {count} user(s)", "affected": count}
 
 
+@router.post("/users/{user_id}/qr-pass")
+def issue_user_qr_pass(
+    user_id: int,
+    valid_hours: int = Query(24, ge=1, le=168),
+    allowed_node_ids: Optional[List[int]] = Query(None),
+    db: Session = Depends(get_db),
+    current_admin=Depends(verify_system_admin),
+):
+    """Issue a signed, offline-verifiable temporary QR Access Pass (SCQR1) for a user or visitor."""
+    user = (
+        db.query(User)
+        .options(joinedload(User.visitor))
+        .filter(User.user_id == user_id)
+        .first()
+    )
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not user.is_active:
+        raise HTTPException(status_code=400, detail="Cannot issue a QR access pass for an inactive user")
+
+    from app.core.qr_pass import create_user_qr_pass
+
+    valid_from = None
+    valid_until = None
+    if user.visitor is not None and user.visitor.access_expiry is not None:
+        valid_from = user.visitor.access_start
+        valid_until = user.visitor.access_expiry
+
+    pass_bundle = create_user_qr_pass(
+        user_id=user.user_id,
+        display_name=user.full_name,
+        valid_hours=valid_hours,
+        valid_from=valid_from,
+        valid_until=valid_until,
+        allowed_node_ids=allowed_node_ids,
+    )
+    record_audit(
+        db,
+        actor_user_id=current_admin.user_id,
+        action="iam.qr_pass.issued",
+        target_type="user",
+        target_id=user.user_id,
+        result="success",
+        details={
+            "pass_id": pass_bundle["pass_id"],
+            "valid_until": pass_bundle["valid_until"],
+            "allowed_node_ids": pass_bundle["allowed_node_ids"],
+        },
+    )
+    db.commit()
+    return pass_bundle
+
+
 # ==========================================
 # EFFECTIVE ACCESS & BULK CSV IMPORT (ALL ROLES)
 # ==========================================
