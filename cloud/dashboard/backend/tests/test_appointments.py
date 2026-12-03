@@ -30,7 +30,7 @@ def db_session(monkeypatch):
     Session = sessionmaker(bind=engine)
     db = Session()
 
-    # Stub out RabbitMQ broker so unit tests run offline deterministically
+    # Stub out Haraka SMTP relay broker so unit tests run offline deterministically
     class _DummyBroker:
         published = []
 

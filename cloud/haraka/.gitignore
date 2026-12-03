@@ -1,0 +1,5 @@
+node_modules/
+queue/
+logs/
+config/auth_flat_file.ini
+config/smtp_forward.ini

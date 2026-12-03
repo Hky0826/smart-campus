@@ -1,0 +1,23 @@
+[Unit]
+Description=Smart Campus Haraka SMTP Relay & Outbound Mail Queue
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__APP_USER__
+Group=__APP_USER__
+WorkingDirectory=__INSTALL_DIR__/cloud/haraka
+EnvironmentFile=/etc/smart-campus/production.env
+Environment=HARAKA_HOST=127.0.0.1
+ExecStart=/bin/sh __INSTALL_DIR__/cloud/haraka/entrypoint.sh
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

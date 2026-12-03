@@ -270,7 +270,6 @@ def test_notification_workflows_all_event_types_and_audit_trail(test_env, monkey
             pass
 
     monkeypatch.setattr(ns, "SessionLocal", lambda: _SessionProxy(db))
-    monkeypatch.setattr(ns, "_try_publish_rabbitmq", lambda payload: False)
 
     sent_emails = []
 

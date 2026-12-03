@@ -197,7 +197,7 @@ Run the PowerShell launcher script from the project root directory (`Code_FYP`):
 # Development mode with live auto-reload
 .\start_cloud.ps1 -Reload
 
-# The notification worker and local RabbitMQ broker start automatically
+# The self-hosted Haraka SMTP relay starts automatically
 .\start_cloud.ps1 -Reload
 
 # Optional: skip the worker when it is managed separately
@@ -210,9 +210,8 @@ Run the PowerShell launcher script from the project root directory (`Code_FYP`):
 3. Tests Redis responsiveness (`PONG`).
 4. Verifies connectivity to MySQL on port `3306`.
 5. Prepares database tables safely using `prepare_cloud.py`.
-6. Starts the local RabbitMQ broker when `RABBITMQ_URL` is not configured.
-7. Starts the notification worker.
-8. Launches Uvicorn server on `http://127.0.0.1:8000`.
+6. Builds/starts the local Haraka SMTP relay (`cloud/haraka`) on port `2525` when no external `HARAKA_HOST` is configured.
+7. Launches Uvicorn server on `http://127.0.0.1:8000`.
 
 *Alternatively, you can double-click `start_cloud.bat` in Windows File Explorer.*
 

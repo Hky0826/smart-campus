@@ -32,6 +32,7 @@ jobs:
             cloud/dashboard/backend/tests/test_security_alerts.py \
             cloud/dashboard/backend/tests/test_biometric_retention.py \
             cloud/dashboard/backend/tests/test_watchlist_and_commands.py \
+            cloud/dashboard/backend/tests/test_haraka_relay.py \
             surveillance/tests/test_sync_emmc.py
 
   frontend-build:

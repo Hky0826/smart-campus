@@ -1,0 +1,16 @@
+{
+  "name": "smart-campus-haraka",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-hosted Haraka SMTP relay and outbound mail queue for Smart Campus Cloud",
+  "scripts": {
+    "start": "haraka -c .",
+    "check": "node -c plugins/smart_campus_relay.js"
+  },
+  "dependencies": {
+    "Haraka": "^3.1.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

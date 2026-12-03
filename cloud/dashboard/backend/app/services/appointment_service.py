@@ -110,9 +110,14 @@ def _dispatch_notifications(
     unique_ids = list(dict.fromkeys(uid for uid in recipient_ids if uid is not None))
     if not unique_ids:
         return
+    users_by_id = {
+        u.user_id: u
+        for u in db.query(User).filter(User.user_id.in_(unique_ids)).all()
+    }
     payloads = [
         build_notification(
             recipient_user_id=uid,
+            recipient_email=(users_by_id[uid].email if uid in users_by_id else None),
             title=title,
             body=body,
             appointment_id=appointment_id,

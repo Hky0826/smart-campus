@@ -448,8 +448,10 @@ def retry_notification(
     if notif.status == "SENT":
         raise HTTPException(status_code=400, detail="Notification has already been sent")
 
+    recipient = db.query(User).filter(User.user_id == notif.recipient_user_id).first()
     payload = build_notification(
         recipient_user_id=notif.recipient_user_id,
+        recipient_email=(recipient.email if recipient else None),
         title=notif.title,
         body=notif.body,
         appointment_id=notif.appointment_id,

@@ -6,9 +6,8 @@ and consumer.js.
 Features:
 - Host & Visitor payload construction with CID-embedded route visualization PNGs (visitor-only)
 - All 4 event types: appointment_routing, visitor_arrival, emergency_alert, visitor_navigation
-- Ethereal Sandbox (auto-provisioned & cached) + Real SMTP delivery with 3x retry & error classification
-- Dual dispatch: publishes to RabbitMQ (pika) when RABBITMQ_URL is configured and reachable,
-  and executes seamlessly via FastAPI BackgroundTasks in-process otherwise
+- Haraka self-hosted SMTP relay, Real SMTP, and Ethereal Sandbox delivery with 3x retry & error classification
+- Async dispatch via FastAPI BackgroundTasks handing off directly to the Haraka MTA queue
 - Atomic idempotency (PENDING/QUEUED -> RETRYING -> SENT/FAILED) in MySQL `notifications` table
 """
 
@@ -165,26 +164,50 @@ def _build_per_floor_html(visualizations: list[dict], instructions: list[dict]) 
     return "".join(parts)
 
 
+def _default_email_mode() -> str:
+    explicit = os.getenv("EMAIL_MODE", "").strip().lower()
+    if explicit:
+        return explicit
+    if os.getenv("HARAKA_HOST", "").strip():
+        return "haraka"
+    return "ethereal"
+
+
 def _send_email_smtp(
     *,
     to_email: str,
     subject: str,
     html_content: str,
     attachments: list[dict] | None = None,
-    delivery_mode: str = "ethereal",
+    delivery_mode: str = "",
+    message_id: str | None = None,
     max_retries: int = 3,
 ) -> dict[str, Any]:
-    mode = (delivery_mode or os.getenv("EMAIL_MODE") or "ethereal").lower()
-    sender = os.getenv("SMTP_FROM") or os.getenv("SMTP_USER") or "noreply@campusnavigation.com"
+    mode = (delivery_mode or _default_email_mode()).lower()
+    sender = (
+        os.getenv("SMTP_FROM")
+        or os.getenv("HARAKA_FROM")
+        or os.getenv("SMTP_USER")
+        or "noreply@smart-campus.local"
+    )
 
-    if mode == "smtp":
-        host = os.getenv("SMTP_HOST", "")
-        port = int(os.getenv("SMTP_PORT", "587") or 587)
-        user = os.getenv("SMTP_USER", "")
-        password = os.getenv("SMTP_PASSWORD", "")
+    if mode == "haraka":
+        host = (os.getenv("HARAKA_HOST") or os.getenv("SMTP_HOST") or "127.0.0.1").strip()
+        port = int(os.getenv("HARAKA_PORT") or os.getenv("SMTP_PORT") or "2525")
+        user = (os.getenv("HARAKA_AUTH_USER") or os.getenv("SMTP_USER") or "").strip()
+        password = (os.getenv("HARAKA_AUTH_PASS") or os.getenv("SMTP_PASSWORD") or "").strip()
         use_ssl = os.getenv("SMTP_SECURE", "").lower() == "true" or port == 465
-        if not host or not user or not password:
-            return {"success": False, "error": "SMTP configuration is incomplete (SMTP_HOST/USER/PASSWORD)."}
+        use_starttls = os.getenv("HARAKA_STARTTLS", os.getenv("SMTP_STARTTLS", "false")).lower() == "true"
+        ethereal_web = None
+    elif mode == "smtp":
+        host = os.getenv("SMTP_HOST", "").strip()
+        port = int(os.getenv("SMTP_PORT", "587") or 587)
+        user = os.getenv("SMTP_USER", "").strip()
+        password = os.getenv("SMTP_PASSWORD", "").strip()
+        use_ssl = os.getenv("SMTP_SECURE", "").lower() == "true" or port == 465
+        use_starttls = os.getenv("SMTP_STARTTLS", "true").lower() == "true" and not use_ssl
+        if not host:
+            return {"success": False, "error": "SMTP configuration is incomplete (SMTP_HOST is required)."}
         ethereal_web = None
     else:
         try:
@@ -194,6 +217,7 @@ def _send_email_smtp(
             user = acct["user"]
             password = acct["pass"]
             use_ssl = bool(acct["smtp"].get("secure"))
+            use_starttls = not use_ssl
             ethereal_web = acct.get("web", "https://ethereal.email")
         except Exception as exc:
             return {"success": False, "error": f"Ethereal account setup failed: {exc}"}
@@ -202,6 +226,8 @@ def _send_email_smtp(
     msg["From"] = f'"Campus Navigation Hub" <{sender}>'
     msg["To"] = to_email
     msg["Subject"] = subject
+    if message_id:
+        msg["X-Smart-Campus-Message-ID"] = message_id
     alt = MIMEMultipart("alternative")
     alt.attach(MIMEText(html_content, "html", "utf-8"))
     msg.attach(alt)
@@ -221,9 +247,11 @@ def _send_email_smtp(
                 server: smtplib.SMTP = smtplib.SMTP_SSL(host, port, timeout=15)
             else:
                 server = smtplib.SMTP(host, port, timeout=15)
-                server.starttls()
+                if use_starttls:
+                    server.starttls()
             with server:
-                server.login(user, password)
+                if user and password:
+                    server.login(user, password)
                 # Use low-level mail/rcpt/data so we capture Ethereal's 250 response containing MSGID=...
                 code, resp = server.mail(sender)
                 if code != 250:
@@ -365,7 +393,7 @@ def process_notification_payload(payload: dict[str, Any]) -> dict[str, Any]:
         db.commit()
 
         notif_type = payload.get("notification_type", "HOST")
-        mode = payload.get("email_delivery_mode") or os.getenv("EMAIL_MODE") or "ethereal"
+        mode = payload.get("email_delivery_mode") or _default_email_mode()
 
         if notif_type == "VISITOR":
             to_email = payload.get("visitor_email")
@@ -422,35 +450,6 @@ def process_notification_payload(payload: dict[str, Any]) -> dict[str, Any]:
         return {"success": False, "error": str(exc)}
     finally:
         db.close()
-
-
-def _try_publish_rabbitmq(payload: dict[str, Any]) -> bool:
-    url = os.getenv("RABBITMQ_URL", "").strip()
-    if not url:
-        return False
-    try:
-        import pika
-
-        params = pika.URLParameters(url)
-        params.socket_timeout = 2
-        conn = pika.BlockingConnection(params)
-        ch = conn.channel()
-        q = ch.queue_declare(queue="campus.notifications.queue", durable=True)
-        if getattr(q.method, "consumer_count", 0) <= 0:
-            conn.close()
-            logger.info("RabbitMQ has no active notification consumer; dispatching via FastAPI BackgroundTasks.")
-            return False
-        ch.basic_publish(
-            exchange="",
-            routing_key="campus.notifications.queue",
-            body=json.dumps(payload),
-            properties=pika.BasicProperties(delivery_mode=2),
-        )
-        conn.close()
-        return True
-    except Exception as exc:
-        logger.info("RabbitMQ unavailable (%s); falling back to FastAPI BackgroundTasks.", exc)
-        return False
 
 
 def build_and_dispatch_notifications(
@@ -516,7 +515,7 @@ def build_and_dispatch_notifications(
     visitor_role_name = (
         resolved_visitor.roles[0].role_name if resolved_visitor.roles else "VISITOR"
     )
-    delivery_mode = req_body.get("email_delivery_mode") or os.getenv("EMAIL_MODE") or "ethereal"
+    delivery_mode = req_body.get("email_delivery_mode") or _default_email_mode()
 
     host_payload = None
     if resolved_host and host_msg_id:
@@ -584,11 +583,10 @@ def build_and_dispatch_notifications(
     for p in (host_payload, visitor_payload):
         if p is None:
             continue
-        if not _try_publish_rabbitmq(p):
-            if background_tasks is not None:
-                background_tasks.add_task(process_notification_payload, p)
-            else:
-                process_notification_payload(p)
+        if background_tasks is not None:
+            background_tasks.add_task(process_notification_payload, p)
+        else:
+            process_notification_payload(p)
 
     return {
         "message_id": host_msg_id,

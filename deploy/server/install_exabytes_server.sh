@@ -33,11 +33,11 @@ echo "Provisioning Native Smart Campus Server on Exabytes Linux"
 echo "Install Dir: ${INSTALL_DIR} | User: ${APP_USER} | Domain: ${DOMAIN}"
 echo "============================================================"
 
-# 1. System packages (native MySQL, Redis, RabbitMQ, Nginx, Python, OpenCV libs)
+# 1. System packages (native MySQL, Redis, Node.js for Haraka, Nginx, Python, OpenCV libs)
 apt-get update
 apt-get install -y --no-install-recommends \
     python3 python3-venv python3-pip \
-    mysql-server redis-server rabbitmq-server \
+    mysql-server redis-server nodejs npm \
     nginx certbot python3-certbot-nginx \
     libgl1 libglib2.0-0 curl ca-certificates
 
@@ -65,8 +65,13 @@ sudo -u "${APP_USER}" "${INSTALL_DIR}/.venv/bin/pip" install --upgrade pip
 sudo -u "${APP_USER}" "${INSTALL_DIR}/.venv/bin/pip" install torch --index-url https://download.pytorch.org/whl/cpu
 sudo -u "${APP_USER}" "${INSTALL_DIR}/.venv/bin/pip" install -r "${INSTALL_DIR}/cloud/requirements.txt"
 
+# 4b. Install self-hosted Haraka SMTP relay dependencies
+chown -R "${APP_USER}:${APP_USER}" "${INSTALL_DIR}/cloud/haraka"
+chmod +x "${INSTALL_DIR}/cloud/haraka/entrypoint.sh"
+sudo -u "${APP_USER}" npm --prefix "${INSTALL_DIR}/cloud/haraka" install --omit=dev --no-audit --no-fund
+
 # 5. Install systemd services & daily PDPA retention timer
-for unit in smart-campus-server.service smart-campus-retention.service; do
+for unit in smart-campus-haraka.service smart-campus-server.service smart-campus-retention.service; do
     sed \
         -e "s|__INSTALL_DIR__|${INSTALL_DIR}|g" \
         -e "s|__APP_USER__|${APP_USER}|g" \
@@ -75,8 +80,8 @@ done
 cp "${INSTALL_DIR}/deploy/server/smart-campus-retention.timer" /etc/systemd/system/smart-campus-retention.timer
 
 systemctl daemon-reload
-systemctl enable mysql redis-server rabbitmq-server nginx
-systemctl enable smart-campus-server.service smart-campus-retention.timer
+systemctl enable mysql redis-server nginx
+systemctl enable smart-campus-haraka.service smart-campus-server.service smart-campus-retention.timer
 
 # 6. Install Nginx reverse proxy config
 sed "s|SERVER_DOMAIN|${DOMAIN}|g" \

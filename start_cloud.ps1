@@ -11,7 +11,8 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $python = Join-Path $repoRoot ".venv\Scripts\python.exe"
 $redisContainer = "smart-campus-redis"
-$rabbitmqContainer = "smart-campus-rabbitmq"
+$harakaContainer = "smart-campus-haraka"
+$harakaImage = "smart-campus-haraka:local"
 $envFile = Join-Path $repoRoot "cloud\dashboard\backend\.env"
 
 function Stop-WithMessage([string]$Message) {
@@ -63,49 +64,57 @@ if (-not $redisReady) {
     Stop-WithMessage "Redis did not become ready. Check: docker logs $redisContainer"
 }
 
-# The notification worker uses RabbitMQ by default. Start a local broker when
-# no external broker URL is configured; deployments can provide RABBITMQ_URL.
-$rabbitmqUrl = $env:RABBITMQ_URL
-if (-not $rabbitmqUrl -and (Test-Path -LiteralPath $envFile)) {
+# Notifications relay through the self-hosted Haraka SMTP service in cloud/haraka.
+# Start a local Haraka container when no external HARAKA_HOST is configured.
+$harakaHost = $env:HARAKA_HOST
+if (-not $harakaHost -and (Test-Path -LiteralPath $envFile)) {
     foreach ($line in Get-Content -LiteralPath $envFile) {
-        if ($line -match '^\s*RABBITMQ_URL\s*=\s*(.*?)\s*$') {
-            $rabbitmqUrl = $matches[1].Trim()
+        if ($line -match '^\s*HARAKA_HOST\s*=\s*(.*?)\s*$') {
+            $harakaHost = $matches[1].Trim()
             break
         }
     }
 }
 
-if (-not $rabbitmqUrl) {
-    $rabbitmqReady = Test-NetConnection -ComputerName 127.0.0.1 -Port 5672 -WarningAction SilentlyContinue
-    if (-not $rabbitmqReady.TcpTestSucceeded) {
-        $rabbitmqNames = @(docker ps -a --filter "name=^$rabbitmqContainer`$" --format "{{.Names}}")
-        if ($rabbitmqNames -notcontains $rabbitmqContainer) {
-            Write-Host "Creating local RabbitMQ container..." -ForegroundColor Cyan
-            docker run -d --name $rabbitmqContainer -p "127.0.0.1:5672:5672" -p "127.0.0.1:15672:15672" --restart unless-stopped rabbitmq:3-management | Out-Host
+if (-not $harakaHost -or $harakaHost -eq "127.0.0.1" -or $harakaHost -eq "localhost") {
+    $harakaPort = if ($env:HARAKA_PORT) { [int]$env:HARAKA_PORT } else { 2525 }
+    $harakaReady = Test-NetConnection -ComputerName 127.0.0.1 -Port $harakaPort -WarningAction SilentlyContinue
+    if (-not $harakaReady.TcpTestSucceeded) {
+        $harakaNames = @(docker ps -a --filter "name=^$harakaContainer`$" --format "{{.Names}}")
+        if ($harakaNames -notcontains $harakaContainer) {
+            Write-Host "Building local Haraka SMTP relay image from cloud/haraka..." -ForegroundColor Cyan
+            docker build -t $harakaImage (Join-Path $repoRoot "cloud\haraka") | Out-Host
             if ($LASTEXITCODE -ne 0) {
-                Stop-WithMessage "RabbitMQ container creation failed. Check whether port 5672 is already in use."
+                Stop-WithMessage "Haraka image build failed. Check cloud\haraka\Dockerfile."
+            }
+            Write-Host "Creating local Haraka SMTP relay container..." -ForegroundColor Cyan
+            docker run -d --name $harakaContainer -p "127.0.0.1:${harakaPort}:2525" -e "HARAKA_DELIVERY_MODE=sink" --restart unless-stopped $harakaImage | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                Stop-WithMessage "Haraka container creation failed. Check whether port $harakaPort is already in use."
             }
         } else {
-            $runningRabbitmq = @(docker ps --filter "name=^$rabbitmqContainer`$" --format "{{.Names}}")
-            if ($runningRabbitmq -notcontains $rabbitmqContainer) {
-                Write-Host "Starting existing RabbitMQ container..." -ForegroundColor Cyan
-                docker start $rabbitmqContainer | Out-Host
+            $runningHaraka = @(docker ps --filter "name=^$harakaContainer`$" --format "{{.Names}}")
+            if ($runningHaraka -notcontains $harakaContainer) {
+                Write-Host "Starting existing Haraka SMTP relay container..." -ForegroundColor Cyan
+                docker start $harakaContainer | Out-Host
                 if ($LASTEXITCODE -ne 0) {
-                    Stop-WithMessage "The existing RabbitMQ container could not be started."
+                    Stop-WithMessage "The existing Haraka container could not be started."
                 }
             }
         }
     }
 
-    $rabbitmqReady = $false
-    for ($attempt = 1; $attempt -le 30; $attempt++) {
-        $rabbitmqReady = Test-NetConnection -ComputerName 127.0.0.1 -Port 5672 -WarningAction SilentlyContinue
-        if ($rabbitmqReady.TcpTestSucceeded) { break }
+    $harakaReady = $false
+    for ($attempt = 1; $attempt -le 20; $attempt++) {
+        $harakaReady = Test-NetConnection -ComputerName 127.0.0.1 -Port $harakaPort -WarningAction SilentlyContinue
+        if ($harakaReady.TcpTestSucceeded) { break }
         Start-Sleep -Seconds 1
     }
-    if (-not $rabbitmqReady.TcpTestSucceeded) {
-        Stop-WithMessage "RabbitMQ did not become ready. Check: docker logs $rabbitmqContainer"
+    if (-not $harakaReady.TcpTestSucceeded) {
+        Stop-WithMessage "Haraka did not become ready on port $harakaPort. Check: docker logs $harakaContainer"
     }
+    if (-not $env:HARAKA_HOST) { $env:HARAKA_HOST = "127.0.0.1" }
+    if (-not $env:HARAKA_PORT) { $env:HARAKA_PORT = $harakaPort.ToString() }
 }
 
 # This launcher is for local development. Point the config loader at a
