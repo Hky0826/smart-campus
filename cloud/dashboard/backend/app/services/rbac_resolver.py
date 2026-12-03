@@ -10,8 +10,11 @@ campus Nodes (locations) and Edge Devices across:
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import datetime as dt
 import json
+import threading
+import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, TypedDict
 
 from sqlalchemy.exc import OperationalError, ProgrammingError
@@ -33,9 +36,36 @@ from app.models.models import (
     NodeRBAC,
     NodeUserAccess,
     Programme,
+    Role,
+    Staff,
     Student,
     User,
+    UserRole,
+    Visitor,
 )
+
+# Short-TTL in-process caches keyed by SQLAlchemy engine bind id.
+# Automatically bypassed on SQLite (used by unit tests) so test isolation is never affected.
+_CACHE_LOCK = threading.Lock()
+_GROUP_MEMBERSHIP_CACHE: Dict[int, Tuple[float, Any]] = {}
+_RULE_LOOKUP_CACHE: Dict[int, Tuple[float, Dict[str, Dict[Any, str]]]] = {}
+_GROUP_CACHE_TTL_SECONDS = 15.0
+_LOOKUP_CACHE_TTL_SECONDS = 30.0
+
+
+def _is_sqlite_session(db: Session) -> bool:
+    try:
+        bind = db.get_bind()
+        return getattr(getattr(bind, "dialect", None), "name", "") == "sqlite"
+    except Exception:
+        return True
+
+
+def invalidate_rbac_cache() -> None:
+    """Clear in-process RBAC/ABAC membership and lookup caches after writes."""
+    with _CACHE_LOCK:
+        _GROUP_MEMBERSHIP_CACHE.clear()
+        _RULE_LOOKUP_CACHE.clear()
 
 
 class NodePolicy(TypedDict):
@@ -309,16 +339,259 @@ def evaluate_membership_rules(
     return matched
 
 
+@dataclass
+class _FastUserIndex:
+    """Lightweight column-projected, pre-indexed user dataset for fast ABAC rule evaluation."""
+
+    active_user_ids: Set[int] = field(default_factory=set)
+    roles_by_user: Dict[int, Set[str]] = field(default_factory=dict)
+    users_by_role: Dict[str, Set[int]] = field(default_factory=dict)
+    # Active student attributes: user_id -> (student_id, faculty_id, programme_id, study_level_upper, intake_int)
+    active_students: Dict[int, Tuple[str, Optional[str], Optional[str], str, Optional[int]]] = field(default_factory=dict)
+    users_by_programme: Dict[str, Set[int]] = field(default_factory=dict)
+    users_by_student_faculty: Dict[str, Set[int]] = field(default_factory=dict)
+    users_by_study_level: Dict[str, Set[int]] = field(default_factory=dict)
+    users_by_intake: Dict[int, Set[int]] = field(default_factory=dict)
+    # Staff & lecturer attributes
+    staff_by_user: Dict[int, Tuple[Optional[str], str, str]] = field(default_factory=dict)  # (dept_id, staff_type_upper, pos_lower)
+    lecturer_by_user: Dict[int, Tuple[Optional[str], Optional[str], str, Optional[str], str, str]] = field(default_factory=dict)
+    users_by_lecturer_faculty: Dict[str, Set[int]] = field(default_factory=dict)
+    users_by_department: Dict[str, Set[int]] = field(default_factory=dict)
+    # Visitor windows: user_id -> (start_utc, expiry_utc)
+    visitors_by_user: Dict[int, Tuple[Optional[dt.datetime], Optional[dt.datetime]]] = field(default_factory=dict)
+    # Course enrollments: course_id -> set of (user_id, semester)
+    users_by_course: Dict[int, Set[int]] = field(default_factory=dict)
+    users_by_course_sem: Dict[Tuple[int, int], Set[int]] = field(default_factory=dict)
+
+
+def _build_fast_user_index(db: Session, *, include_courses: bool = False) -> _FastUserIndex:
+    idx = _FastUserIndex()
+    try:
+        active_rows = db.query(User.user_id).filter(User.is_active.is_(True)).all()
+        idx.active_user_ids = {int(r[0]) for r in active_rows}
+        if not idx.active_user_ids:
+            return idx
+
+        role_rows = (
+            db.query(UserRole.user_id, Role.role_name)
+            .join(Role, UserRole.role_id == Role.role_id)
+            .all()
+        )
+        for uid, rname in role_rows:
+            uid_i = int(uid)
+            if uid_i not in idx.active_user_ids:
+                continue
+            r_up = str(rname).upper()
+            idx.roles_by_user.setdefault(uid_i, set()).add(r_up)
+            idx.users_by_role.setdefault(r_up, set()).add(uid_i)
+
+        prog_study_level: Dict[str, str] = {
+            pid: (slvl or "").upper()
+            for pid, slvl in db.query(Programme.programme_id, Programme.study_level).all()
+        }
+
+        student_id_to_uid: Dict[str, int] = {}
+        student_rows = (
+            db.query(
+                Student.user_id,
+                Student.student_id,
+                Student.faculty_id,
+                Student.programme_id,
+                Student.intake,
+                Student.enrollment_status,
+            )
+            .all()
+        )
+        for uid, sid, fid, pid, intake, estatus in student_rows:
+            uid_i = int(uid)
+            if uid_i not in idx.active_user_ids or estatus != "ACTIVE":
+                continue
+            slvl_up = prog_study_level.get(pid, "") if pid else ""
+            try:
+                intake_i = int(intake) if intake is not None else None
+            except (TypeError, ValueError):
+                intake_i = None
+            idx.active_students[uid_i] = (sid, fid, pid, slvl_up, intake_i)
+            student_id_to_uid[sid] = uid_i
+            if pid:
+                idx.users_by_programme.setdefault(pid, set()).add(uid_i)
+            if fid:
+                idx.users_by_student_faculty.setdefault(fid, set()).add(uid_i)
+            if slvl_up:
+                idx.users_by_study_level.setdefault(slvl_up, set()).add(uid_i)
+            if intake_i is not None:
+                idx.users_by_intake.setdefault(intake_i, set()).add(uid_i)
+
+        staff_by_sid: Dict[str, Tuple[Optional[str], str, str]] = {}
+        staff_rows = db.query(Staff.user_id, Staff.staff_id, Staff.department_id, Staff.staff_type, Staff.position).all()
+        for uid, st_id, did, stype, pos in staff_rows:
+            uid_i = int(uid)
+            st_up = str(stype or "ADMINISTRATIVE").upper()
+            pos_lo = str(pos or "").lower()
+            staff_by_sid[st_id] = (did, st_up, pos_lo)
+            if uid_i in idx.active_user_ids:
+                idx.staff_by_user[uid_i] = (did, st_up, pos_lo)
+                if did:
+                    idx.users_by_department.setdefault(did, set()).add(uid_i)
+
+        lec_rows = db.query(Lecturer.user_id, Lecturer.faculty_id, Lecturer.staff_id, Lecturer.Position_desc).all()
+        for uid, fid, st_id, pos_desc in lec_rows:
+            uid_i = int(uid)
+            if uid_i not in idx.active_user_ids:
+                continue
+            ls_did, ls_type, ls_pos = staff_by_sid.get(st_id, (None, "", "")) if st_id else (None, "", "")
+            idx.lecturer_by_user[uid_i] = (fid, ls_did, str(pos_desc or "").lower(), ls_did, ls_type, ls_pos)
+            if fid:
+                idx.users_by_lecturer_faculty.setdefault(fid, set()).add(uid_i)
+            if ls_did:
+                idx.users_by_department.setdefault(ls_did, set()).add(uid_i)
+
+        vis_rows = db.query(Visitor.user_id, Visitor.access_start, Visitor.access_expiry).all()
+        for uid, vstart, vexp in vis_rows:
+            uid_i = int(uid)
+            if uid_i in idx.active_user_ids:
+                idx.visitors_by_user[uid_i] = (_naive_utc(vstart), _naive_utc(vexp))
+
+        if include_courses:
+            enr_rows = (
+                db.query(CourseEnrollment.student_id, CourseEnrollment.course_id, CourseEnrollment.semester)
+                .filter(CourseEnrollment.status == "ENROLLED")
+                .all()
+            )
+            for sid, cid, sem in enr_rows:
+                uid_i = student_id_to_uid.get(sid)
+                if uid_i is None:
+                    continue
+                cid_i, sem_i = int(cid), int(sem)
+                idx.users_by_course.setdefault(cid_i, set()).add(uid_i)
+                idx.users_by_course_sem.setdefault((cid_i, sem_i), set()).add(uid_i)
+    except (OperationalError, ProgrammingError):
+        db.rollback()
+    return idx
+
+
+def _eval_rule_fast(rule: Dict[str, Any], idx: _FastUserIndex, now_utc: dt.datetime) -> Set[int]:
+    """Evaluate a single AND-rule using pre-indexed set intersections (O(candidates), not O(all users))."""
+    if not rule:
+        return set()
+
+    role_name = rule.get("role_name")
+    student_only_keys = {"programme_id", "study_level", "intake", "course_id", "semester"}
+    requires_active_student = role_name == "STUDENT" or any(k in rule for k in student_only_keys)
+
+    # Start from the smallest indexed candidate set
+    candidate_sets: List[Set[int]] = []
+    if role_name:
+        candidate_sets.append(idx.users_by_role.get(role_name, set()))
+    if requires_active_student:
+        candidate_sets.append(set(idx.active_students.keys()))
+    if "programme_id" in rule:
+        candidate_sets.append(idx.users_by_programme.get(rule["programme_id"], set()))
+    if "study_level" in rule:
+        candidate_sets.append(idx.users_by_study_level.get(rule["study_level"], set()))
+    if "intake" in rule:
+        candidate_sets.append(idx.users_by_intake.get(int(rule["intake"]), set()))
+    if "course_id" in rule or "semester" in rule:
+        if "course_id" not in rule:
+            return set()
+        cid = int(rule["course_id"])
+        if "semester" in rule:
+            candidate_sets.append(idx.users_by_course_sem.get((cid, int(rule["semester"])), set()))
+        else:
+            candidate_sets.append(idx.users_by_course.get(cid, set()))
+    if "faculty_id" in rule:
+        fid = rule["faculty_id"]
+        if role_name == "STUDENT" or any(k in rule for k in student_only_keys):
+            candidate_sets.append(idx.users_by_student_faculty.get(fid, set()))
+        elif role_name == "LECTURER":
+            candidate_sets.append(idx.users_by_lecturer_faculty.get(fid, set()))
+        else:
+            candidate_sets.append(
+                idx.users_by_student_faculty.get(fid, set()) | idx.users_by_lecturer_faculty.get(fid, set())
+            )
+    if "department_id" in rule:
+        candidate_sets.append(idx.users_by_department.get(rule["department_id"], set()))
+
+    if candidate_sets:
+        candidate_sets.sort(key=len)
+        candidates = set(candidate_sets[0])
+        for s in candidate_sets[1:]:
+            candidates &= s
+            if not candidates:
+                return set()
+    else:
+        candidates = set(idx.active_user_ids)
+
+    # Secondary attribute filters (staff_type, position_contains, visitor window)
+    needs_staff_type = "staff_type" in rule
+    needs_pos = "position_contains" in rule
+    needs_visitor = role_name == "VISITOR"
+    if not (needs_staff_type or needs_pos or needs_visitor):
+        return candidates
+
+    needle = str(rule.get("position_contains") or "").strip().lower() if needs_pos else ""
+    if needs_pos and not needle:
+        return set()
+
+    result: Set[int] = set()
+    for uid in candidates:
+        st = idx.staff_by_user.get(uid)
+        lec = idx.lecturer_by_user.get(uid)
+        if needs_staff_type:
+            eff_type = st[1] if st is not None else (lec[4] if lec is not None and lec[4] else "")
+            if eff_type != rule["staff_type"]:
+                continue
+        if needs_pos:
+            haystacks = [
+                st[2] if st is not None else "",
+                lec[2] if lec is not None else "",
+                lec[5] if lec is not None else "",
+            ]
+            if not any(needle in h for h in haystacks if h):
+                continue
+        if needs_visitor:
+            vis = idx.visitors_by_user.get(uid)
+            if vis is None or vis[1] is None:
+                continue
+            vstart, vexp = vis
+            if now_utc >= vexp:
+                continue
+            if vstart is not None and now_utc < vstart:
+                continue
+        result.add(uid)
+    return result
+
+
 def build_rule_summaries(db: Session, rules: Any) -> List[str]:
     """Render concise human-readable summaries for dynamic AccessGroup rules."""
     parsed = parse_membership_rules(rules)
     if not parsed:
         return []
 
-    fac_names = {f.faculty_id: f.faculty_name for f in _safe_query_all(db, Faculty)}
-    prog_names = {p.programme_id: p.programme_name for p in _safe_query_all(db, Programme)}
-    dept_names = {d.department_id: d.department_name for d in _safe_query_all(db, Department)}
-    course_codes = {c.course_id: c.course_code for c in _safe_query_all(db, Course)}
+    use_cache = not _is_sqlite_session(db)
+    bind_key = id(db.get_bind()) if use_cache else 0
+    lookups = None
+    if use_cache:
+        with _CACHE_LOCK:
+            cached = _RULE_LOOKUP_CACHE.get(bind_key)
+            if cached and (time.monotonic() - cached[0]) < _LOOKUP_CACHE_TTL_SECONDS:
+                lookups = cached[1]
+
+    if lookups is None:
+        lookups = {
+            "fac": {f.faculty_id: f.faculty_name for f in _safe_query_all(db, Faculty)},
+            "prog": {p.programme_id: p.programme_name for p in _safe_query_all(db, Programme)},
+            "dept": {d.department_id: d.department_name for d in _safe_query_all(db, Department)},
+            "course": {c.course_id: c.course_code for c in _safe_query_all(db, Course)},
+        }
+        if use_cache:
+            with _CACHE_LOCK:
+                _RULE_LOOKUP_CACHE[bind_key] = (time.monotonic(), lookups)
+
+    fac_names = lookups["fac"]
+    prog_names = lookups["prog"]
+    dept_names = lookups["dept"]
+    course_codes = lookups["course"]
 
     summaries: List[str] = []
     for rule in parsed:
@@ -357,6 +630,14 @@ def _load_group_memberships_detailed(
     db: Session,
 ) -> tuple[Dict[int, Set[int]], Dict[int, Set[int]], Dict[int, Set[int]], Dict[int, str]]:
     """Load group role memberships, static user overrides, and dynamically matched users."""
+    use_cache = not _is_sqlite_session(db)
+    bind_key = id(db.get_bind()) if use_cache else 0
+    if use_cache:
+        with _CACHE_LOCK:
+            cached = _GROUP_MEMBERSHIP_CACHE.get(bind_key)
+            if cached and (time.monotonic() - cached[0]) < _GROUP_CACHE_TTL_SECONDS:
+                return cached[1]
+
     group_roles: Dict[int, Set[int]] = {}
     group_static_users: Dict[int, Set[int]] = {}
     group_dynamic_users: Dict[int, Set[int]] = {}
@@ -382,21 +663,20 @@ def _load_group_memberships_detailed(
             parsed_by_group[grp.group_id] = parsed
 
     if any_rules:
-        users_cache = _load_active_users_with_profiles(db)
-        enrollments_cache = _load_active_enrollments_by_student(db) if any_course_rules else {}
+        idx = _build_fast_user_index(db, include_courses=any_course_rules)
         now_utc = dt.datetime.utcnow()
         for gid, parsed in parsed_by_group.items():
-            matched = evaluate_membership_rules(
-                db,
-                parsed,
-                users_cache=users_cache,
-                active_enrollments_by_student=enrollments_cache,
-                now=now_utc,
-            )
+            matched: Set[int] = set()
+            for rule in parsed:
+                matched |= _eval_rule_fast(rule, idx, now_utc)
             if matched:
                 group_dynamic_users[gid] = matched
 
-    return group_roles, group_static_users, group_dynamic_users, group_names
+    result = (group_roles, group_static_users, group_dynamic_users, group_names)
+    if use_cache:
+        with _CACHE_LOCK:
+            _GROUP_MEMBERSHIP_CACHE[bind_key] = (time.monotonic(), result)
+    return result
 
 
 def _load_group_memberships(db: Session) -> tuple[Dict[int, Set[int]], Dict[int, Set[int]], Dict[int, str]]:

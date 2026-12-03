@@ -34,6 +34,7 @@ from app.services.rbac_resolver import (
     build_rule_summaries,
     evaluate_membership_rules,
     explain_user_access_for_target,
+    invalidate_rbac_cache,
     parse_membership_rules,
     resolve_all_device_policies,
     resolve_all_node_policies,
@@ -356,6 +357,7 @@ def _replace_user_enrollment(
 router = APIRouter(prefix="/iam", tags=["Identity & Access Management"])
 
 def _schedule_edge_sync(background_tasks: Optional[BackgroundTasks]) -> None:
+    invalidate_rbac_cache()
     fn = push_sync_to_all_edges or _push_sync_to_all_edges
     if background_tasks is not None and fn is not None:
         background_tasks.add_task(fn)
@@ -907,24 +909,36 @@ def list_users_paginated(
     else:
         query = query.order_by(sort_col.desc(), User.user_id.desc())
 
+    from sqlalchemy.orm import load_only
+    from sqlalchemy import case
+
     users = (
         query.options(
             selectinload(User.roles),
-            selectinload(User.embeddings),
-            joinedload(User.location),
-            joinedload(User.student),
-            joinedload(User.lecturer),
-            joinedload(User.staff),
-            joinedload(User.visitor),
-            joinedload(User.admin),
+            selectinload(User.embeddings).load_only(
+                UserFaceEmbedding.user_id,
+                UserFaceEmbedding.template_name,
+            ),
+            selectinload(User.location),
+            selectinload(User.student).selectinload(Student.programme_rel),
+            selectinload(User.student).selectinload(Student.faculty_rel),
+            selectinload(User.lecturer).selectinload(Lecturer.faculty_rel),
+            selectinload(User.lecturer).selectinload(Lecturer.staff).selectinload(Staff.department_rel),
+            selectinload(User.staff).selectinload(Staff.department_rel),
+            selectinload(User.visitor),
+            selectinload(User.admin),
         )
         .offset((safe_page - 1) * page_size)
         .limit(page_size)
         .all()
     )
 
-    total_users = db.query(func.count(User.user_id)).scalar() or 0
-    active_users = db.query(func.count(User.user_id)).filter(User.is_active.is_(True)).scalar() or 0
+    counts_row = db.query(
+        func.count(User.user_id),
+        func.coalesce(func.sum(case((User.is_active.is_(True), 1), else_=0)), 0),
+    ).one()
+    total_users = int(counts_row[0] or 0)
+    active_users = int(counts_row[1] or 0)
     face_enrolled_users = (
         db.query(func.count(func.distinct(UserFaceEmbedding.user_id))).scalar() or 0
     )

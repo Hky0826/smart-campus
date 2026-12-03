@@ -24,11 +24,15 @@ class Settings:
     
     @property
     def DATABASE_URL(self) -> URL:
+        host = self.DB_HOST.strip()
+        if host.lower() == "localhost":
+            # Avoid Windows IPv6 (::1) DNS fallback latency on every TCP connection
+            host = "127.0.0.1"
         return URL.create(
             "mysql+mysqlconnector",
             username=self.DB_USER,
             password=self.DB_PASSWORD,
-            host=self.DB_HOST,
+            host=host,
             port=int(self.DB_PORT),
             database=self.DB_NAME,
         )
