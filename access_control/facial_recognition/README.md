@@ -1,97 +1,51 @@
-# Access Control Facial Recognition
+# Access Control Facial Recognition Engine (`access_control/facial_recognition/`)
 
-OpenCV YuNet & SFace face-recognition pipeline for access control and kiosk authentication.
+Offline-first biometric recognition, Presentation Attack Detection (PAD), access policy evaluation, QR pass verification, GPIO door control, and cloud synchronization engine.
 
 ## Architecture Overview
 
 - **Face Detection**: OpenCV `YuNet` (`face_detection_yunet_2023mar_int8bq.onnx`)
 - **Face Alignment**: 5-landmark affine alignment
-- **Face Recognition**: OpenCV `SFace` (`face_recognition_sface_2021dec.onnx`) generating 128D feature vectors
-- **Cloud Synchronization**: Downstream sync pulls `openvc_sface` templates from cloud backend (`module=access_control`)
-- **Voice Feedback**: Prerecorded `access_granted.wav` and `access_denied.wav` spoken audio
-
----
-
-## Directory Structure
-
-```text
-access_control/facial_recognition/
-├── data/                    Local SQLite database storage (device_local.db)
-├── models/
-│   └── access_control/      YuNet and SFace ONNX models
-├── setup_sqlite.py          Database setup and migration script
-├── setup_sqlite.sql         SQLite schema definition for openvc_sface embeddings
-├── src/
-│   ├── config.py            Loads settings from access_control/.env on startup
-│   ├── sync.py              Cloud synchronization worker & API
-│   ├── api/                 FastAPI server and kiosk facade endpoints
-│   ├── camera/              Threaded OpenCV camera reader
-│   ├── face/                YuNet detector, SFace embedder, tracker, quality & spoofing checks
-│   └── pipelines/           AccessControlPipeline & AccessControlAudioCoordinator
-└── tests/                   Pytest unit test suite
-```
+- **Face Recognition**: OpenCV `SFace` (`face_recognition_sface_2021dec.onnx`, 128D templates synced via `module=access_control`)
+- **Anti-Spoofing (PAD)**: MiniFASNetV2 ONNX (`2.7_80x80_MiniFASNetV2.onnx`)
+- **Offline Policy Engine (`src/access_policy.py`)**: Enforces active user status, device/node RBAC + ABAC direct user grants, visitor windows, configurable per-door offline grace period (`policy_max_age_seconds`), and timezone-aware weekday/hour/holiday schedules with 24/7 exempt roles.
+- **Offline QR Fallback (`src/qr_pass.py`)**: Verifies HMAC-SHA256 signed `SCQR1` temporary passes via `POST /api/access/verify-qr-pass`.
+- **Door Hardware (`src/hardware/door_controller.py`)**: Supports `NORMAL`, `HOLD_OPEN`, `LOCKDOWN`, and `EVACUATION_UNLOCK` modes plus DPS (`DOOR_FORCED_OPEN` / `DOOR_HELD_OPEN`), `REX`, and `ENCLOSURE_TAMPER` alarms.
+- **eMMC-Safe Sync (`src/sync.py`)**: Uses policy-version hashing and in-memory freshness leases so idle polling performs zero SQLite/eMMC writes, plus a persistent HMAC-signed WebSocket control channel for live config updates, secret rotation, remote unlock, emergency overrides, and fleet commands (`force_sync`, `restart_service`, `reboot`).
 
 ---
 
 ## Setup & Running
 
-### 1. Database Setup
+### 1. Install Dependencies & Models
+```bash
+pip install -r access_control/facial_recognition/requirements.txt
+bash access_control/facial_recognition/download_models.sh
+python access_control/facial_recognition/scripts/download_pad_model.py
+```
 
-The normal first start initializes or migrates the local SQLite database
-automatically. The access-control display then opens a guided setup screen;
-you do not need to create or edit an edge `.env` file. For a headless or
-pre-provisioned device, the schema can still be prepared manually:
-
+### 2. Local SQLite Initialization
+First startup creates/migrates local SQLite automatically (WAL mode + eMMC pragmas). For manual headless prep:
 ```bash
 python access_control/facial_recognition/setup_sqlite.py
 ```
 
-### 2. Direct Pipeline Execution
-
-Run access control pipeline with display:
-
+### 3. Run the Local Kiosk FastAPI Server
 ```bash
-python -m access_control.facial_recognition.src.pipelines.access_control
+uvicorn access_control.facial_recognition.src.api.main:app --host 127.0.0.1 --port 8001
 ```
+*(In production on Raspberry Pi / CM5, this is managed by `access_control/deploy/systemd/kiosk-face-api.service`.)*
 
-To run without camera window display:
-
-```bash
-python -m access_control.facial_recognition.src.pipelines.access_control --no-display
-```
-
-To run without audio/chatbot:
-
-```bash
-python -m access_control.facial_recognition.src.pipelines.access_control --no-audio
-```
-
-### 3. FastAPI Service Execution
-
-Start the REST API server:
-
-```bash
-uvicorn access_control.facial_recognition.src.api.main:app --host 0.0.0.0 --port 8080
-```
-
-On a new device, the API starts without cloud credentials, creates the
-SQLite schema, and exposes setup instructions through the device UI. Cloud
-synchronization starts only after the administrator enters the dashboard URL,
-generated device ID, and one-time device secret on that screen.
-
-Key Endpoints:
-- `POST /access-control/frame`: Process single BGR image frame
-- `GET /health`: Service health check
-- `GET /sync/status`: Synchronization status
-- `GET /models/status`: Verify ONNX model paths
-- `POST /chatbot/chat`: Proxy user queries to RAG chatbot backend
+### Key Local Endpoints
+- `GET /health` · `GET /sync/status` · `GET /models/status`
+- `POST /kiosk/access/frame` · `POST /access-control/frame`
+- `POST /api/access/verify-qr-pass` (offline `SCQR1` QR pass verification & unlock)
+- `POST /chatbot/chat` (proxies authenticated RAG queries to central server)
 
 ---
 
 ## Running Tests
 
-Run the test suite:
-
 ```bash
-pytest access_control/facial_recognition/tests
+pytest access_control/facial_recognition/tests -v
 ```

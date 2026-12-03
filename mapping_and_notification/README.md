@@ -1,91 +1,21 @@
-# Campus Navigation System
+# Campus Mapping, Wayfinding & AI Floorplan Services (`mapping_and_notification/`)
 
-A comprehensive, multi-floor, multi-building routing and navigation system with a React frontend, Node.js/Express backend, RabbitMQ-based notification engine, and Python FastAPI AI microservice for map processing.
+> **Production Integration Notice**: Campus Mapping, Multi-Floor A* Wayfinding, Notifications, and AI Floorplan Wall/Room Analysis are **natively integrated into the unified central server (`cloud/`)** and served in the Admin Dashboard at **`/dashboard/mapping-notification`** (API prefix `/api/mapping-notification`). You do **not** need to run the legacy standalone Node.js port-5000 backend or port-3000 React app in production.
 
-## 🏗 System Architecture
+## Active Components Used in Production
 
-The Campus Navigation System is composed of four major components working in tandem:
+- **`ai-services/`** (loaded in-process by `cloud/run_cloud_services.py` and `cloud/dashboard/backend/app/routers/mapping.py`):
+  - OpenCV wall/corridor/doorway-threshold detection and OCR-based room labeling (`src/config/semantic_rules.yaml`).
+  - See [ai-services/README.md](ai-services/README.md) for the full computer-vision pipeline and semantic keyword configuration.
 
-### 1. React Frontend (`/frontend`)
-The administrative dashboard and primary user interface for managing campus maps.
-* **Core Responsibilities**: 
-  * Map upload and floorplan management.
-  * Interactive Konva-based canvas for drawing nodes and edges.
-  * Role-Based Access Control (RBAC) configuration for pathways.
-  * Testing navigation flows and viewing pathing visualization.
-* **Tech Stack**: React 19, Tailwind CSS, Konva (canvas rendering).
+## Legacy Standalone Components (`backend/` & `frontend/`)
 
-### 2. Node.js Backend (`/backend`)
-The core API server, database interface, and navigation engine.
-* **Core Responsibilities**: 
-  * Authentication and role management.
-  * Storing graphs (nodes, edges, floorplans, buildings) in MySQL.
-  * Executing the multi-floor **A* Pathfinding Algorithm**.
-  * Generating step-by-step natural language routing instructions.
-  * Generating visual `.png` route previews.
-  * Publishing notification events to RabbitMQ.
-* **Tech Stack**: Node.js, Express, MySQL2, JSON Web Tokens.
+The `backend/` (Express/Node.js) and `frontend/` (Create React App) subfolders are retained only for historical reference and migration scripts:
+- Production floorplan management, interactive Konva node/edge editing, RBAC pathway rules, and route previews live in `cloud/dashboard/frontend/src/pages/CampusMapPage.jsx`.
+- Production API routes and A* routing live in `cloud/dashboard/backend/app/routers/mapping.py`.
 
-### 3. RabbitMQ Notification System (`/backend/consumer.js`)
-An asynchronous, decoupled messaging system for handling heavy external integrations.
-* **Core Responsibilities**:
-  * Offloading email/notification delivery from the main API thread.
-  * Generating rich HTML emails containing navigation routes and images.
-  * Ethereal integration for local development/testing of emails.
-* **Tech Stack**: amqplib, nodemailer, RabbitMQ.
+## Running AI Services Tests
 
-### 4. Python AI Services (`/ai-services`)
-A computer vision microservice designed to process map imagery.
-* **Core Responsibilities**:
-  * Analyzing uploaded floorplans via OpenCV.
-  * Detecting walls and obstacles to aid in automatic path generation.
-* **Tech Stack**: Python, FastAPI, OpenCV, Pydantic.
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-* **Node.js** (v18+)
-* **Python** (3.9+)
-* **MySQL** Server
-* **RabbitMQ** Server
-
-### 1. Database Setup
-1. Create a MySQL database named `campus_navigation`.
-2. Import the schema (if applicable).
-3. Ensure your MySQL server is running on the default port.
-
-### 2. Environment Configuration
-Copy `.env.example` to `.env` in the following locations and populate the values:
-* `backend/.env`
-* `ai-services/.env`
-
-### 3. Installation
-From the root directory, install all dependencies for the entire system:
 ```bash
-npm run install:all
+pytest mapping_and_notification/ai-services/tests -v
 ```
-
-### 4. Running the Complete System
-You can start the frontend, backend, RabbitMQ consumer, and AI service simultaneously using the root startup script:
-```bash
-npm start
-```
-This will launch:
-* Backend API on `http://localhost:5000`
-* AI Service on `http://localhost:8000`
-* Frontend App on `http://localhost:3000`
-* The RabbitMQ background consumer.
-
----
-
-## 🛠 Important Commands
-The root `package.json` provides scripts to manage individual services:
-* `npm run start:backend` — Starts the Node.js API with Nodemon.
-* `npm run start:consumer` — Starts the RabbitMQ email consumer worker.
-* `npm run start:ai` — Starts the FastAPI server via Uvicorn.
-* `npm run start:frontend` — Starts the React development server.
-
-## 🔐 Role-Based Access Control (RBAC)
-Paths and nodes can be restricted by roles (Admin, Staff, Student, Visitor). The navigation engine factors in the user's role dynamically during A* pathfinding, ensuring that users are only routed through corridors and elevators they are authorized to access.

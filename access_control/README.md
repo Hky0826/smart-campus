@@ -1,162 +1,114 @@
-# Standalone Access Control Module
+# Access Control Edge Kiosk Module (`access_control/`)
 
-The `access_control` directory is a standalone module extracted for edge access control, voice chatbot interactions, PySide6 GUI interface, and cloud synchronization. It uses OpenCV **YuNet** (face detection) and **SFace** (facial recognition), loading configuration directly from `.env` on every startup.
+Standalone offline-first edge software for Raspberry Pi 5 / CM5 door kiosks. Combines OpenCV **YuNet** (face detection), **SFace** (128D recognition), **MiniFASNet** (anti-spoofing PAD), **ByteTrack**, GPIO door relay & hardware sensor control, **SCQR1** offline QR pass verification, **PipeWire WebRTC AEC** full-duplex voice I/O for Gemini Live, and a native **PySide6 / QML** touchscreen UI.
 
 ```text
 access_control/
-├── .env                     Active environment configuration file (loaded automatically on start)
-├── .env.example             Configuration template with descriptions
-├── audio_io/                Voice chatbot recording, Gemini cloud RAG proxy, audio feedback, and playback
-│   └── sounds/              Prerecorded voice feedback (access_granted.wav, access_denied.wav)
-├── facial_recognition/      Face detection (YuNet), recognition (SFace), sync, database, and FastAPI endpoints
-│   ├── models/
-│   │   └── access_control/  ONNX models (face_detection_yunet_2023mar_int8bq.onnx, face_recognition_sface_2021dec.onnx)
-│   ├── src/
-│   │   ├── api/             FastAPI server (main.py) & kiosk facade (kiosk.py)
-│   │   ├── face/            YuNet detector, SFace embedder, tracking, quality & spoofing checks
-│   │   ├── pipelines/       Access control pipeline (access_control.py) & audio coordinator (access_audio.py)
-│   │   └── sync.py          Cloud synchronization engine for openvc_sface embeddings
-│   └── tests/               Pytest automated test suite
-├── ui/
-│   └── access_control_gui/       PySide6 / QML native desktop GUI application
-└── test/                    Evaluation & benchmarking framework
+├── .env.example                 Configuration template (optional override; QR pairing saves runtime config outside repo)
+├── run.py                       Unified dev launcher (API + QML GUI)
+├── deploy/                      Production Raspberry Pi / CM5 systemd appliance installer, units & storage pruner
+│   ├── install_pi_appliance.sh  One-shot Pi provisioning (systemd, watchdog, volatile journald, PipeWire AEC, cron)
+│   ├── prune_edge_storage.py    Daily synced SQLite log & expired snapshot pruner
+│   └── systemd/                 kiosk-face-api.service, kiosk-gui.service, surveillance.service
+├── audio_io/                    PipeWire WebRTC AEC (setup_pi_aec.sh), echo canceller, Gemini Live & HTTP audio I/O
+├── facial_recognition/          YuNet/SFace/PAD pipeline, offline access policy/schedules, QR pass verifier, door GPIO, sync
+│   ├── download_models.sh       Downloads YuNet & SFace ONNX models
+│   ├── scripts/download_pad_model.py  Downloads MiniFASNetV2 PAD ONNX model
+│   └── src/
+│       ├── access_policy.py     Offline RBAC/ABAC, visitor window, grace period, and weekday/hour/holiday schedule engine
+│       ├── qr_pass.py           HMAC-SHA256 SCQR1 offline QR access pass verifier
+│       ├── hardware/door_controller.py  Relay control, DoorMode (NORMAL/HOLD_OPEN/LOCKDOWN/EVACUATION), DPS/REX/Tamper
+│       ├── sync.py              Idle-write-free SQLite sync, WebSocket control channel, remote commands
+│       └── api/                 FastAPI local kiosk backend (port 8080 / 8001)
+└── ui/access_control_gui/       PySide6 / QML fullscreen kiosk interface (SetupView QR scanner, CameraView, ChatbotView)
 ```
 
 ---
 
-## Quick Start
+## 1. Production Setup on Raspberry Pi 5 / CM5
 
-### 1. Environment & Dependencies
-
-Install required Python dependencies:
-
+### A. System Packages (Debian Bookworm / Raspberry Pi OS 64-bit)
 ```bash
+sudo apt update && sudo apt install -y \
+  python3-venv python3-picamera2 python3-gpiozero python3-lgpio \
+  alsa-utils pipewire pipewire-audio wireplumber
+```
+
+### B. Python Dependencies & ONNX Models
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r access_control/facial_recognition/requirements.txt
+pip install -r access_control/audio_io/requirements.txt
+pip install -r access_control/ui/access_control_gui/requirements.txt
+
+bash access_control/facial_recognition/download_models.sh
+python access_control/facial_recognition/scripts/download_pad_model.py
 ```
 
-Create `.env` from `.env.example`:
-
+### C. Install Unattended Appliance Services
 ```bash
-cp access_control/.env.example access_control/.env
+sudo ./access_control/deploy/install_pi_appliance.sh --mode kiosk
 ```
+This configures:
+- `kiosk-face-api.service` and `kiosk-gui.service` (`Restart=always`)
+- Volatile RAM-capped `journald` (`RuntimeMaxUse=64M`) to prevent eMMC/SD flash wear
+- 15-second hardware watchdog for automatic recovery
+- PipeWire WebRTC AEC (`access_control/audio_io/setup_pi_aec.sh`)
+- Daily local SQLite synced-log & snapshot pruning (`prune_edge_storage.py`)
 
-### 2. Initialize Database
+### D. Pair with the Central Server
+1. In the Admin Dashboard, go to **Edge Devices → Add Device → Pair / QR**.
+2. On first boot, the kiosk opens `SetupView.qml` with a live QR scanner—hold the dashboard QR code in front of the camera.
+3. Runtime credentials are saved outside the repository at `~/.smart-campus-edge/device_runtime.env` and the device connects immediately over WebSocket.
 
-Setup local SQLite database (`device_local.db`):
+---
+
+## 2. Local Development Quick Start
 
 ```bash
-python access_control/facial_recognition/setup_sqlite.py
-```
-
-### 3. Unified Launcher (`run.py`)
-
-Run both the FastAPI backend server and the PySide6 QML GUI together with a single command:
-
-```bash
+# Run both local API and PySide6 QML GUI together
 python access_control/run.py
-```
 
-Other available modes:
-
-```bash
-# Run API server only
+# Or run individually:
 python access_control/run.py api
-
-# Run GUI only
 python access_control/run.py gui
 ```
 
-### 4. Direct Pipeline Execution
+---
 
-Run direct access control pipeline with camera display and voice feedback:
+## 3. Hardware Wiring (Raspberry Pi 5 / CM5)
 
-```bash
-python -m access_control.facial_recognition.src.pipelines.access_control
-```
+### CSI Camera (Sony IMX219)
+1. Connect ribbon cable to `CAM0` or `CAM1` (contacts facing HDMI ports on Pi 5).
+2. Verify detection: `rpicam-hello --list-cameras`.
+3. Keep `EDGE_CAMERA=auto` (auto-detects CSI IMX219 first, falls back to USB/V4L2).
 
-*Press spacebar while the window is focused to initiate a voice chatbot interaction.*
+### Magnetic Door Lock Relay (Fail-Safe)
+| Relay Pin | Pi 5 Header Pin | Function |
+| :--- | :--- | :--- |
+| **VCC** | Pin 2 or 4 | 5V power |
+| **GND** | Pin 6 or 9 | Ground |
+| **IN / Signal** | Pin 11 | BCM GPIO 17 (open-drain active-low by default) |
 
-### 5. Run Kiosk API Server Manually
+- Power Supply (+) → Relay **`COM`**; Relay **`NC`** → Maglock (+); Power Supply (-) → Maglock (-).
+- Hardware alarms (`DOOR_FORCED_OPEN`, `DOOR_HELD_OPEN`, `ENCLOSURE_TAMPER`) and `REX` egress handlers are supported in `DoorController` (`src/hardware/door_controller.py`).
 
-Start FastAPI kiosk backend server:
-
-```bash
-uvicorn access_control.facial_recognition.src.api.main:app --host 0.0.0.0 --port 8080
-```
+### Key Environment Overrides (`access_control/.env`)
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `EDGE_CAMERA` | `auto` | `auto`, `csi`, `/dev/video*`, `0`, or RTSP URL |
+| `EDGE_DOOR_RELAY_ENABLED` | `true` | Enable GPIO relay output |
+| `EDGE_DOOR_RELAY_PIN` | `17` | BCM GPIO pin for relay |
+| `EDGE_DOOR_UNLOCK_DURATION_SECONDS` | `5.0` | Default momentary unlock hold duration |
+| `EDGE_ACCESS_PAD_REQUIRED` | `true` (prod) | Require MiniFASNet anti-spoofing before unlock |
+| `EDGE_ACCESS_MAX_POLICY_AGE_SECONDS` | `86400` (via cloud) | Per-door offline grace period (managed in Dashboard) |
+| `EDGE_ALLOW_REMOTE_REBOOT` | `false` | Opt-in flag allowing dashboard `reboot` command over WS |
 
 ---
 
-## Configuration (`.env`)
-
-All parameters are configurable via `access_control/.env`. Key parameters include:
-
-| Setting | Default | Description |
-|---|---|---|
-| `EDGE_CAMERA` | `auto` | Camera source: `auto` (auto-detects CSI IMX219 on RPi 5, falls back to V4L2), `csi`, `/dev/video4`, `0`, or RTSP URL |
-| `EDGE_ACCESS_DETECTOR_MODEL_PATH` | `models/access_control/face_detection_yunet_2023mar_int8bq.onnx` | Path to YuNet ONNX detection model |
-| `EDGE_ACCESS_EMBEDDING_MODEL_PATH` | `models/access_control/face_recognition_sface_2021dec.onnx` | Path to SFace ONNX recognition model |
-| `EDGE_ACCESS_DETECTION_THRESHOLD` | `0.60` | Detector confidence threshold |
-| `EDGE_ACCESS_RECOGNITION_THRESHOLD` | `0.363` | SFace cosine similarity threshold |
-| `EDGE_ACCESS_REQUIRE_LIVENESS` | `true` | Enable motion/liveness anti-spoofing |
-| `EDGE_ACCESS_AUDIO_ENABLED` | `true` | Enable voice feedback & chatbot |
-| `EDGE_SYNC_CLOUD_URL` | `http://127.0.0.1:8000` | Central cloud database sync server |
-
-### Raspberry Pi 5 & CSI Camera Setup (IMX219)
-
-For Sony IMX219 cameras connected to Raspberry Pi 5 via MIPI CSI (`CAM0` or `CAM1`):
-1. Connect the 15-pin to 22-pin ribbon cable to either `CAM0` or `CAM1` (ensure contacts face the HDMI ports on Pi 5).
-2. Install the official Raspberry Pi camera library:
-   ```bash
-   sudo apt update && sudo apt install -y python3-picamera2
-   ```
-3. Verify sensor detection:
-   ```bash
-   rpicam-hello --list-cameras
-   ```
-4. Keep `EDGE_CAMERA=auto` (default) to automatically use the CSI camera, or set `EDGE_CAMERA=csi` to force CSI mode. If no CSI camera is attached, the system seamlessly falls back to USB / V4L2 `/dev/video*`.
-
-### Raspberry Pi 5 Relay & Magnetic Door Lock Setup
-
-When a registered face is positively verified, the module activates the GPIO relay to unlock a magnetic door lock for a configurable duration (default: 5.0 seconds).
-
-#### 1. Hardware Dependencies on Raspberry Pi 5 (RP1 GPIO)
-Raspberry Pi 5 requires `gpiozero` and `lgpio` (Debian Bookworm):
-```bash
-sudo apt update && sudo apt install -y python3-gpiozero python3-lgpio
-```
-
-#### 2. Physical Pinout Connection (Raspberry Pi 5 to Relay)
-Connect female-to-female jumper wires from the Raspberry Pi 40-pin header to the relay module:
-
-| Relay Module Pin | Raspberry Pi 5 Pin | Header Location | Description |
-|---|---|---|---|
-| **VCC** | **Pin 2** (or Pin 4) | Top-right outer pin | **5V Power** to relay coil/optocoupler |
-| **GND** | **Pin 6** (or Pin 9) | Third pin down on outer column | **Ground** common return |
-| **IN / Signal** | **Pin 11** | Sixth pin down on inner column | **BCM GPIO 17** (3.3V trigger signal) |
-
-#### 3. Magnetic Door Lock Fail-Safe Wiring
-Magnetic door locks are **Fail-Safe** (power cut = unlocked):
-1. External Power Supply (+) 12V/5V $\to$ Relay **`COM`** (Common).
-2. Relay **`NC`** (Normally Closed) $\to$ Magnetic Lock **(+)**.
-3. External Power Supply (-) $\to$ Magnetic Lock **(-)**.
-
-*(When idle, the circuit is closed and the magnet holds the door locked. When access is granted, the relay energizes, opening the `NC` contact and releasing the door magnet).*
-
-#### 4. Environment Configuration
-Configurable via `access_control/.env`:
-```bash
-EDGE_DOOR_RELAY_ENABLED=true
-EDGE_DOOR_RELAY_PIN=17
-EDGE_DOOR_UNLOCK_DURATION_SECONDS=5.0
-EDGE_DOOR_RELAY_ACTIVE_HIGH=false
-```
-
----
-
-## Automated Tests
-
-Run test suite:
+## 4. Automated Tests
 
 ```bash
-pytest access_control/facial_recognition/tests
+pytest access_control/facial_recognition/tests -v
 ```

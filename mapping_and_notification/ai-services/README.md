@@ -1,6 +1,6 @@
 # AI Services — Developer Guide
 
-> Campus Navigation System · AI Services · Phase 1.5.3
+> Smart Campus Floorplan AI Services · Loaded in-process by the unified `cloud/` FastAPI server (`/api/mapping-notification`) — no separate microservice port or Docker container is required in production.
 
 ---
 
