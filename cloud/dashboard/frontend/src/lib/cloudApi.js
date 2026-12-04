@@ -45,6 +45,8 @@ export async function cloudFetch(url, options = {}) {
     response.status === 401 &&
     !url.includes('/api/auth/login') &&
     !url.includes('/api/auth/me') &&
+    !url.includes('/api/auth/extend') &&
+    !url.includes('/api/auth/session') &&
     !url.includes('/api/self-enroll/')
   ) {
     if (typeof unauthorizedHandler === 'function') {

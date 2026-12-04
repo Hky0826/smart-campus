@@ -5,6 +5,7 @@ import { ThemeProvider } from './providers/ThemeProvider';
 import { ToastProvider } from './providers/ToastProvider';
 import { AuthProvider, useAuthSession } from './providers/AuthProvider';
 import { AppShell } from './components/layout/AppShell';
+import { SessionExpiryModal } from './components/layout/SessionExpiryModal';
 import { LoginPage } from './pages/LoginPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { UsersPage } from './pages/UsersPage';
@@ -61,8 +62,9 @@ function AuthenticatedRoutes() {
   }
 
   return (
-    <Routes>
-      <Route path="/dashboard" element={<AppShell />}>
+    <>
+      <Routes>
+        <Route path="/dashboard" element={<AppShell />}>
         <Route index element={<Navigate to="/dashboard/overview" replace />} />
         <Route path="overview" element={<OverviewPage />} />
 
@@ -116,8 +118,10 @@ function AuthenticatedRoutes() {
 
         <Route path="*" element={<Navigate to="/dashboard/overview" replace />} />
       </Route>
-      <Route path="*" element={<Navigate to="/dashboard/overview" replace />} />
-    </Routes>
+        <Route path="*" element={<Navigate to="/dashboard/overview" replace />} />
+      </Routes>
+      <SessionExpiryModal />
+    </>
   );
 }
 

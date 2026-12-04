@@ -44,6 +44,7 @@ class Settings:
     JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
     MAPPING_JWT_SECRET: str = os.getenv("MAPPING_JWT_SECRET", "")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "120"))
+    SESSION_EXTEND_GRACE_MINUTES: int = int(os.getenv("SESSION_EXTEND_GRACE_MINUTES", "720"))
     EDGE_ACCESS_PAD_THRESHOLD: float = float(os.getenv("EDGE_ACCESS_PAD_THRESHOLD", "0.75"))
     APP_ENV: str = os.getenv("APP_ENV", "development").lower()
     DASHBOARD_ORIGINS: tuple[str, ...] = tuple(

@@ -41,8 +41,14 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_STATE_TTL_SECONDS = 300
 
 
-def _issue_admin_session(admin: Admin, response: Response, db: Session) -> None:
-    """Create a persistent JWTSession and set HttpOnly access + CSRF cookies."""
+def _issue_admin_session(admin: Admin, response: Response, db: Session) -> datetime:
+    """Create a persistent JWTSession and set HttpOnly access + CSRF cookies.
+
+    Cookie max_age includes SESSION_EXTEND_GRACE_MINUTES beyond the JWT exp so
+    the browser still presents the signed cookie to POST /api/auth/extend after
+    normal expiry, while all regular endpoints strictly enforce JWT exp and
+    JWTSession.expires_at.
+    """
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     session_uuid = uuid.uuid4().hex
     jti = uuid.uuid4().hex
@@ -73,14 +79,16 @@ def _issue_admin_session(admin: Admin, response: Response, db: Session) -> None:
     )
     session.token_hash = get_sha256_hash(access_token)
     db.commit()
-    max_age = int(access_token_expires.total_seconds())
+    cookie_max_age = int(
+        (settings.ACCESS_TOKEN_EXPIRE_MINUTES + max(0, settings.SESSION_EXTEND_GRACE_MINUTES)) * 60
+    )
     response.set_cookie(
         settings.ACCESS_COOKIE_NAME,
         access_token,
         httponly=True,
         secure=settings.COOKIE_SECURE,
         samesite="lax",
-        max_age=max_age,
+        max_age=cookie_max_age,
         path="/",
     )
     response.set_cookie(
@@ -89,9 +97,10 @@ def _issue_admin_session(admin: Admin, response: Response, db: Session) -> None:
         httponly=False,
         secure=settings.COOKIE_SECURE,
         samesite="lax",
-        max_age=max_age,
+        max_age=cookie_max_age,
         path="/",
     )
+    return expires_at
 
 
 def _issue_portal_session(user: User, response: Response, db: Session) -> None:
@@ -480,33 +489,8 @@ def login(
         )
         
     # Successful Login
-    # Create token payload with admin_id as sub
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    session_uuid = uuid.uuid4().hex
-    jti = uuid.uuid4().hex
-    expires_at = datetime.utcnow() + access_token_expires
-    
-    session = JWTSession(
-        user_id=admin.user_id,
-        token_hash="pending",
-        issued_at=datetime.utcnow(),
-        expires_at=expires_at,
-        is_revoked=False,
-        session_uuid=session_uuid,
-        jti=jti,
-        principal_type="ADMIN",
-    )
-    db.add(session)
-    db.flush()
-    access_token = create_access_token(
-        data={"sub": str(admin.admin_id), "user_id": admin.user_id, "admin_type": admin.admin_type, "principal_type": "ADMIN"},
-        expires_delta=access_token_expires, session_uuid=session_uuid, jti=jti
-    )
-    session.token_hash = get_sha256_hash(access_token)
-    db.commit()
+    _issue_admin_session(admin, response, db)
     clear_failed_logins(login_key)
-    response.set_cookie(settings.ACCESS_COOKIE_NAME, access_token, httponly=True, secure=settings.COOKIE_SECURE, samesite="lax", max_age=int(access_token_expires.total_seconds()), path="/")
-    response.set_cookie(settings.CSRF_COOKIE_NAME, new_csrf_token(), httponly=False, secure=settings.COOKIE_SECURE, samesite="lax", max_age=int(access_token_expires.total_seconds()), path="/")
     
     return {
         "access_token": None,
@@ -547,32 +531,8 @@ def login_json(
             detail="Admin account is deactivated"
         )
         
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    session_uuid = uuid.uuid4().hex
-    jti = uuid.uuid4().hex
-    expires_at = datetime.utcnow() + access_token_expires
-    
-    session = JWTSession(
-        user_id=admin.user_id,
-        token_hash="pending",
-        issued_at=datetime.utcnow(),
-        expires_at=expires_at,
-        is_revoked=False,
-        session_uuid=session_uuid,
-        jti=jti,
-        principal_type="ADMIN",
-    )
-    db.add(session)
-    db.flush()
-    access_token = create_access_token(
-        data={"sub": str(admin.admin_id), "user_id": admin.user_id, "admin_type": admin.admin_type, "principal_type": "ADMIN"},
-        expires_delta=access_token_expires, session_uuid=session_uuid, jti=jti
-    )
-    session.token_hash = get_sha256_hash(access_token)
-    db.commit()
+    _issue_admin_session(admin, response, db)
     clear_failed_logins(login_key)
-    response.set_cookie(settings.ACCESS_COOKIE_NAME, access_token, httponly=True, secure=settings.COOKIE_SECURE, samesite="lax", max_age=int(access_token_expires.total_seconds()), path="/")
-    response.set_cookie(settings.CSRF_COOKIE_NAME, new_csrf_token(), httponly=False, secure=settings.COOKIE_SECURE, samesite="lax", max_age=int(access_token_expires.total_seconds()), path="/")
     
     return {
         "access_token": None,
@@ -608,6 +568,145 @@ def logout(
 @router.get("/me", response_model=AdminResponse)
 def get_me(current_admin: Admin = Depends(get_current_admin)):
     return current_admin
+
+
+@router.get("/session")
+def get_session_status(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Return current admin session expiry and whether it can still be extended."""
+    token = request.cookies.get(settings.ACCESS_COOKIE_NAME)
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else None
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="No active session")
+
+    try:
+        settings.validate_security()
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET,
+            algorithms=[settings.JWT_ALGORITHM],
+            options={"verify_exp": False},
+        )
+        admin_id = str(payload.get("sub")) if payload.get("sub") is not None else ""
+        jti = payload.get("jti")
+        session_uuid = payload.get("session_id")
+        if not admin_id or not jti or not session_uuid or payload.get("principal_type") != "ADMIN":
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session token")
+    except jwt.PyJWTError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session token") from exc
+
+    session = db.query(JWTSession).filter_by(jti=jti, session_uuid=session_uuid, is_revoked=False).first()
+    if session is None:
+        session = db.query(JWTSession).filter_by(token_hash=get_sha256_hash(token), is_revoked=False).first()
+    if not session:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has been logged out")
+
+    now = datetime.utcnow()
+    grace_deadline = session.expires_at + timedelta(minutes=max(0, settings.SESSION_EXTEND_GRACE_MINUTES))
+    expired = session.expires_at <= now
+    can_extend = now <= grace_deadline
+    return {
+        "expired": expired,
+        "can_extend": can_extend,
+        "expires_at": session.expires_at.isoformat() + "Z",
+        "expires_in_seconds": max(0, int((session.expires_at - now).total_seconds())),
+        "grace_expires_at": grace_deadline.isoformat() + "Z",
+    }
+
+
+@router.post("/extend")
+def extend_admin_session(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """Extend an active or recently-expired admin session within SESSION_EXTEND_GRACE_MINUTES.
+
+    Explicitly revoked sessions (logout, password change, admin revocation) cannot
+    be extended. On success, the prior session is rotated (revoked) and fresh
+    HttpOnly access + CSRF cookies are issued.
+    """
+    token = request.cookies.get(settings.ACCESS_COOKIE_NAME)
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else None
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="No session cookie available to extend. Please sign in again.",
+        )
+
+    try:
+        settings.validate_security()
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET,
+            algorithms=[settings.JWT_ALGORITHM],
+            options={"verify_exp": False},
+        )
+        admin_id = str(payload.get("sub")) if payload.get("sub") is not None else ""
+        jti = payload.get("jti")
+        session_uuid = payload.get("session_id")
+        if not admin_id or not jti or not session_uuid or payload.get("principal_type") != "ADMIN":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid session token. Please sign in again.",
+            )
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid session token. Please sign in again.",
+        ) from exc
+
+    token_hash = get_sha256_hash(token)
+    session = db.query(JWTSession).filter_by(jti=jti, session_uuid=session_uuid, is_revoked=False).first()
+    if session is None:
+        session = db.query(JWTSession).filter_by(token_hash=token_hash, is_revoked=False).first()
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session has been logged out or revoked. Please sign in again.",
+        )
+
+    now = datetime.utcnow()
+    grace_deadline = session.expires_at + timedelta(minutes=max(0, settings.SESSION_EXTEND_GRACE_MINUTES))
+    if now > grace_deadline:
+        session.is_revoked = True
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session extension window has expired. Please sign in again.",
+        )
+
+    admin = db.query(Admin).filter_by(admin_id=admin_id).first()
+    if not admin or session.user_id != admin.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate admin account. Please sign in again.",
+        )
+    if not admin.user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin account is deactivated",
+        )
+
+    # Rotate: revoke the old session so its token cannot be replayed, then issue a fresh one.
+    session.is_revoked = True
+    new_expires_at = _issue_admin_session(admin, response, db)
+    return {
+        "extended": True,
+        "expires_at": new_expires_at.isoformat() + "Z",
+        "expires_in_seconds": int(settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60),
+        "admin_id": admin.admin_id,
+        "admin_type": admin.admin_type,
+        "email": admin.user.email,
+        "full_name": admin.user.full_name,
+        "user_id": admin.user_id,
+    }
 
 
 @router.post("/password/change")
