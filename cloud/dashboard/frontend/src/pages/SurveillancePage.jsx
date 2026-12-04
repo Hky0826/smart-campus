@@ -16,9 +16,11 @@ import {
   Film,
   HardDrive,
   History,
+  MapPin,
   Play,
   Plus,
   QrCode,
+  Radio,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -155,81 +157,21 @@ export function SurveillancePage() {
     }
   }, [allCameras, historyCameraId]);
 
-  // 2. Live Wall WebSocket subscription (only open while on Live tab!)
-  const visibleCameraIds = useMemo(() => {
-    const list =
-      liveCategory === 'SURVEILLANCE'
-        ? surveillanceCameras
-        : liveCategory === 'ACCESS_CONTROL'
-          ? accessControlCameras
-          : allCameras;
-    return list.map((c) => c.device_id);
-  }, [liveCategory, surveillanceCameras, accessControlCameras, allCameras]);
-
-  const visibleIdsKey = visibleCameraIds.join(',');
-
-  useEffect(() => {
-    if (activeTab !== 'live' || visibleCameraIds.length === 0) {
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
-      setWsConnected(false);
-      return undefined;
-    }
-
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/api/surveillance/ws/live`;
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      setWsConnected(true);
-      ws.send(
-        JSON.stringify({
-          action: 'subscribe',
-          device_ids: visibleCameraIds,
-          fps: gridCols === 1 ? 8 : 5,
-          width: gridCols === 1 ? 960 : 640,
-        })
-      );
-    };
-
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === 'live_frame' && msg.device_id) {
-          setLivePackets((prev) => ({
-            ...prev,
-            [msg.device_id]: msg,
-          }));
-        }
-      } catch {
-        // ignore malformed packets
-      }
-    };
-
-    ws.onclose = () => {
-      setWsConnected(false);
-    };
-
-    return () => {
-      try {
-        ws.close();
-      } catch {
-        // ignore
-      }
-      if (wsRef.current === ws) wsRef.current = null;
-    };
-  }, [activeTab, visibleIdsKey, gridCols]);
-
-  // 3. User Autocomplete for Person Search & Watchlist
+  // 2. User Autocomplete & Last-Known Locations (for Person Search & Live)
   const { data: userPickerRes } = useQuery({
     queryKey: ['surveillance-user-picker', userQuery],
     queryFn: () =>
       cloudApi.get(`/api/iam/users/paginated?page=1&page_size=10&q=${encodeURIComponent(userQuery.trim())}`),
     enabled: activeTab === 'search' && showUserDropdown,
     staleTime: 15_000,
+  });
+
+  const { data: lastKnownLocations = [], isLoading: loadingLocations } = useQuery({
+    queryKey: ['surveillance-last-known-locations'],
+    queryFn: () => cloudApi.get('/api/infra/last-known-locations?active_only=true'),
+    enabled: activeTab === 'search',
+    refetchInterval: activeTab === 'search' ? 15_000 : false,
+    staleTime: 10_000,
   });
 
   const { data: wlUserPickerRes } = useQuery({
@@ -240,7 +182,7 @@ export function SurveillancePage() {
     staleTime: 15_000,
   });
 
-  // 4. Person Footage Search Query
+  // 3. Person Search & Live Sightings Query
   const computedRange = useMemo(() => {
     if (timePreset === 'custom') {
       return {
@@ -279,7 +221,104 @@ export function SurveillancePage() {
         page_size: 12,
       }),
     enabled: activeTab === 'search',
+    refetchInterval: activeTab === 'search' ? 10_000 : false,
   });
+
+  const liveMatches = footageRes?.live_matches || [];
+
+  const selectedUserLocation = useMemo(() => {
+    if (!selectedUser) return null;
+    return lastKnownLocations.find((loc) => loc.user_id === selectedUser.user_id) || null;
+  }, [lastKnownLocations, selectedUser]);
+
+  const quickLocations = useMemo(() => {
+    const q = userQuery.trim().toLowerCase();
+    const seenOnly = lastKnownLocations.filter((loc) => loc.last_seen || loc.last_known_location);
+    if (!q) return seenOnly.slice(0, 6);
+    return lastKnownLocations
+      .filter(
+        (loc) =>
+          (loc.full_name || '').toLowerCase().includes(q) ||
+          (loc.email || '').toLowerCase().includes(q) ||
+          (loc.room_label || '').toLowerCase().includes(q) ||
+          (loc.building_name || '').toLowerCase().includes(q)
+      )
+      .slice(0, 8);
+  }, [lastKnownLocations, userQuery]);
+
+  // 4. Live Wall & Search WebSocket subscription
+  const visibleCameraIds = useMemo(() => {
+    const list =
+      liveCategory === 'SURVEILLANCE'
+        ? surveillanceCameras
+        : liveCategory === 'ACCESS_CONTROL'
+          ? accessControlCameras
+          : allCameras;
+    return list.map((c) => c.device_id);
+  }, [liveCategory, surveillanceCameras, accessControlCameras, allCameras]);
+
+  const subscribedCameraIds = useMemo(() => {
+    if (activeTab === 'live') return visibleCameraIds;
+    if (activeTab === 'search') return liveMatches.map((m) => m.device_id);
+    return [];
+  }, [activeTab, visibleCameraIds, liveMatches]);
+
+  const subscribedIdsKey = subscribedCameraIds.join(',');
+
+  useEffect(() => {
+    if ((activeTab !== 'live' && activeTab !== 'search') || subscribedCameraIds.length === 0) {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      setWsConnected(false);
+      return undefined;
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/api/surveillance/ws/live`;
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setWsConnected(true);
+      ws.send(
+        JSON.stringify({
+          action: 'subscribe',
+          device_ids: subscribedCameraIds,
+          fps: activeTab === 'live' && gridCols === 1 ? 8 : 5,
+          width: activeTab === 'live' && gridCols === 1 ? 960 : 640,
+        })
+      );
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'live_frame' && msg.device_id) {
+          setLivePackets((prev) => ({
+            ...prev,
+            [msg.device_id]: msg,
+          }));
+        }
+      } catch {
+        // ignore malformed packets
+      }
+    };
+
+    ws.onclose = () => {
+      setWsConnected(false);
+    };
+
+    return () => {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      if (wsRef.current === ws) wsRef.current = null;
+    };
+  }, [activeTab, subscribedIdsKey, gridCols]);
 
   // 5. Camera 24h History Query
   const { data: timelineRes, isLoading: loadingTimeline, refetch: refetchTimeline } = useQuery({
@@ -496,7 +535,7 @@ export function SurveillancePage() {
             {activeTab === 'live'
               ? 'Surveillance — Live Wall'
               : activeTab === 'search'
-                ? 'Surveillance — Person Footage Search'
+                ? 'Surveillance — Person Search & Live'
                 : activeTab === 'history'
                   ? 'Surveillance — Camera History'
                   : activeTab === 'watchlist'
@@ -506,7 +545,7 @@ export function SurveillancePage() {
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             {activeTab === 'cameras'
               ? 'Provision and pair dedicated surveillance cameras, monitor storage usage, and run 90-day footage retention cleanup.'
-              : 'Live multi-camera wall (Surveillance & Access Gates), real-time on-screen identities, person footage search, and 24h camera history.'}
+              : 'Live multi-camera wall (Surveillance & Access Gates), last-known locations, live & recorded person search, and 24h camera history.'}
           </p>
         </div>
 
@@ -1012,10 +1051,137 @@ export function SurveillancePage() {
                 </label>
               </div>
               <span className="text-xs font-semibold text-slate-500">
-                {footageRes?.total ?? 0} matching clip{(footageRes?.total ?? 0) === 1 ? '' : 's'}
+                {liveMatches.length} live · {footageRes?.total ?? 0} recorded clip{(footageRes?.total ?? 0) === 1 ? '' : 's'}
               </span>
             </div>
           </div>
+
+          {/* Simple Last Known Location Lookup */}
+          {!unknownOnly && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                  <MapPin className="w-3.5 h-3.5" />
+                  {selectedUser ? `Last Known Location — ${selectedUser.full_name}` : 'Last Known Locations (Quick Lookup)'}
+                </div>
+                {loadingLocations && <span className="text-[11px] text-slate-400">Refreshing...</span>}
+              </div>
+
+              {selectedUser ? (
+                selectedUserLocation ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/60 dark:bg-emerald-500/10 px-4 py-3">
+                    <div className="space-y-0.5">
+                      <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        {[
+                          selectedUserLocation.building_name,
+                          selectedUserLocation.floor_level != null ? `Floor ${selectedUserLocation.floor_level}` : null,
+                          selectedUserLocation.room_label || (selectedUserLocation.last_known_location ? `Node #${selectedUserLocation.last_known_location}` : null),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || 'No location recorded yet'}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        {selectedUserLocation.last_seen
+                          ? `Last seen: ${formatDateTime(selectedUserLocation.last_seen)}`
+                          : 'Not yet seen by any gate or camera'}
+                      </div>
+                    </div>
+                    {liveMatches.length > 0 && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30">
+                        <Radio className="w-3 h-3 animate-pulse" /> On Live Camera Now ({liveMatches.length})
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-xs text-slate-500">No location record found for this user.</div>
+                )
+              ) : quickLocations.length === 0 ? (
+                <div className="text-xs text-slate-500">
+                  No recent person sightings recorded yet. Type a name above to filter or select a person.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {quickLocations.map((loc) => {
+                    const place =
+                      [
+                        loc.building_name,
+                        loc.floor_level != null ? `F${loc.floor_level}` : null,
+                        loc.room_label || (loc.last_known_location ? `Node #${loc.last_known_location}` : null),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ') || 'Unknown location';
+                    return (
+                      <button
+                        key={loc.user_id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedUser({ user_id: loc.user_id, full_name: loc.full_name, email: loc.email });
+                          setUserQuery(loc.full_name);
+                          setShowUserDropdown(false);
+                          setSearchPage(1);
+                        }}
+                        className="text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:border-indigo-500 px-3 py-2.5 transition-colors"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">{loc.full_name}</span>
+                          <span className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 shrink-0">Inspect</span>
+                        </div>
+                        <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium truncate mt-0.5">
+                          {place}
+                        </div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">
+                          {loc.last_seen ? formatDateTime(loc.last_seen) : 'Never seen'}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Live Now Matches (Access Gates & Surveillance) */}
+          {liveMatches.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">
+                  <Radio className="w-3.5 h-3.5 animate-pulse" />
+                  Live Now — Access Gates &amp; Surveillance ({liveMatches.length})
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigate('/dashboard/surveillance/live')}
+                  className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
+                >
+                  Open Full Live Wall
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {liveMatches.map((m) => {
+                  const fullCam = allCameras.find((c) => c.device_id === m.device_id) || {
+                    device_id: m.device_id,
+                    device_name: m.device_name,
+                    camera_category: m.camera_category,
+                    is_online: m.is_online,
+                    live: {
+                      stream_online: m.is_online,
+                      on_screen: m.matched_detections,
+                      person_count: m.person_count,
+                    },
+                  };
+                  return (
+                    <LiveCameraTile
+                      key={m.device_id}
+                      camera={fullCam}
+                      packet={livePackets[m.device_id]}
+                      showBoxes={showBoxes}
+                      onRecordClip={handleManualRecord}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Cross-Camera Journey Timeline (shown when searching a specific user and clips exist) */}
           {selectedUser && (footageRes?.journey || []).length > 0 && (

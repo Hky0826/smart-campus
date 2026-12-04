@@ -69,7 +69,7 @@ const NAV_GROUPS = [
     title: 'Surveillance',
     items: [
       { to: '/dashboard/surveillance/live', label: 'Live Wall', icon: Video, module: 'infra' },
-      { to: '/dashboard/surveillance/search', label: 'Person Footage Search', icon: Search, module: 'infra' },
+      { to: '/dashboard/surveillance/search', label: 'Person Search & Live', icon: Search, module: 'infra' },
       { to: '/dashboard/surveillance/history', label: 'Camera History', icon: History, module: 'infra' },
       { to: '/dashboard/surveillance/watchlist', label: 'Watchlist & Alerts', icon: ShieldAlert, module: 'infra' },
       { to: '/dashboard/surveillance/cameras', label: 'Surveillance Cameras', icon: Camera, module: 'infra' },

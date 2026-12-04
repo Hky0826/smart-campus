@@ -29,7 +29,7 @@ const NAV_COMMANDS = [
   { label: 'Face ID Enrollment', path: '/dashboard/face-id', module: 'iam', icon: ScanFace, group: 'Pages' },
   { label: 'Access Roles', path: '/dashboard/roles', module: 'iam', icon: Shield, group: 'Pages' },
   { label: 'Surveillance — Live Wall', path: '/dashboard/surveillance/live', module: 'infra', icon: Video, group: 'Pages' },
-  { label: 'Surveillance — Person Footage Search', path: '/dashboard/surveillance/search', module: 'infra', icon: Search, group: 'Pages' },
+  { label: 'Surveillance — Person Search & Live', path: '/dashboard/surveillance/search', module: 'infra', icon: Search, group: 'Pages' },
   { label: 'Surveillance — Camera History', path: '/dashboard/surveillance/history', module: 'infra', icon: Video, group: 'Pages' },
   { label: 'Surveillance — Watchlist & Alerts', path: '/dashboard/surveillance/watchlist', module: 'infra', icon: Shield, group: 'Pages' },
   { label: 'Surveillance — Cameras & Storage', path: '/dashboard/surveillance/cameras', module: 'infra', icon: Video, group: 'Pages' },

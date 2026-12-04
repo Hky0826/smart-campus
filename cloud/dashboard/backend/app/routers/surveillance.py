@@ -416,6 +416,66 @@ def search_user_footage(
 
     serialized = [_serialize_clip(c, matched_user_id=user_id, unknown_only=unknown_only) for c in clips]
 
+    # Live detections from connected cameras (both Surveillance & Access Control gates,
+    # which may not record MP4 clips)
+    live_matches = []
+    if not bookmarked_only and not watchlist_only:
+        dev_query = (
+            db.query(Device)
+            .options(joinedload(Device.node).joinedload(Node.floorplan).joinedload(Floorplan.building))
+            .filter(Device.is_active == True)
+        )
+        if device_id:
+            dev_query = dev_query.filter(Device.device_id == device_id)
+        if cat == "SURVEILLANCE":
+            dev_query = dev_query.filter(Device.device_type == "SURVEILLANCE_CAM")
+        elif cat == "ACCESS_CONTROL":
+            dev_query = dev_query.filter(Device.device_type != "SURVEILLANCE_CAM")
+
+        online_cutoff = dt.datetime.utcnow() - dt.timedelta(seconds=90)
+        for d in dev_query.order_by(Device.device_name.asc()).all():
+            live_state = surveillance_live_hub.get_camera_live_state(d.device_id)
+            ws_connected = _is_ws_connected(d.device_id)
+            heartbeat_online = bool(d.last_heartbeat and d.last_heartbeat >= online_cutoff)
+            is_online = bool(live_state.get("stream_online") or ws_connected or heartbeat_online)
+            on_screen = live_state.get("on_screen") or []
+
+            if user_id is not None:
+                matched = [p for p in on_screen if p.get("user_id") == user_id]
+                if not matched:
+                    continue
+            elif unknown_only:
+                matched = [
+                    p
+                    for p in on_screen
+                    if p.get("user_id") is None or p.get("recognition_status") == "UNKNOWN"
+                ]
+                if not matched:
+                    continue
+            else:
+                matched = list(on_screen)
+                if not is_online and not matched:
+                    continue
+
+            node = d.node
+            floorplan = node.floorplan if node is not None else None
+            building = floorplan.building if floorplan is not None else None
+            live_matches.append(
+                {
+                    "device_id": d.device_id,
+                    "device_name": d.device_name,
+                    "camera_category": _camera_category(d.device_type),
+                    "is_online": is_online,
+                    "person_count": int(live_state.get("person_count") or 0),
+                    "matched_detections": matched,
+                    "updated_at": live_state.get("updated_at"),
+                    "node_id": d.node_id,
+                    "room_label": node.room_label if node is not None else None,
+                    "floor_level": floorplan.floor_level if floorplan is not None else None,
+                    "building_name": building.building_name if building is not None else None,
+                }
+            )
+
     # Build chronological cross-camera journey (oldest -> newest) for the matched results
     journey = []
     for item in reversed(serialized):
@@ -437,6 +497,7 @@ def search_user_footage(
 
     return {
         "items": serialized,
+        "live_matches": live_matches,
         "journey": journey,
         "total": total,
         "page": safe_page,
