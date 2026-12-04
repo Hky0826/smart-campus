@@ -106,11 +106,12 @@ def _personal_spec(name: str, description: str, intent: str, roles: frozenset[st
 _TOOLS: dict[str, ToolSpec] = {
     "navigate_to_destination": ToolSpec(
         "navigate_to_destination",
-        "Resolve a natural campus destination against the current accessible map and calculate directions from the trusted session device.",
+        "Locate a campus destination or calculate turn-by-turn directions from the trusted session device.",
         _schema({
             "destination_description": {"type": "string", "minLength": 1, "maxLength": 240},
             "category": {"type": "string", "maxLength": 40},
             "nearest": {"type": "boolean"},
+            "mode": {"type": "string", "enum": ["locate", "directions"]},
         }, ["destination_description"]),
         roles=frozenset(),
         handler=lambda **kwargs: _handle_navigation(**kwargs),
@@ -232,6 +233,8 @@ def dispatch_tool(
             return _privacy_result(context)
         if re.search(r"\b(?:student|lecturer|staff|visitor|user|person)\s*(?:id\s*)?[#:\-]?[A-Za-z0-9_-]+\b", original_query, re.I) and re.search(r"\b(?:timetable|schedule|class(?:es)?|course(?:s)?|appointment(?:s)?)\b", original_query, re.I):
             return _privacy_result(context)
+    if spec.name == "navigate_to_destination":
+        return spec.handler(context=context, db=db, original_query=original_query, **args)
     return spec.handler(context=context, db=db, **args)
 
 
@@ -310,14 +313,26 @@ def _handle_appointment_participant_location(*, person_name: str | None = None, 
     )
 
 
-def _handle_navigation(*, destination_description: str, category: str | None = None, nearest: bool = False, context, db) -> ToolResult:
+def _handle_navigation(
+    *,
+    destination_description: str,
+    category: str | None = None,
+    nearest: bool = False,
+    mode: str | None = None,
+    original_query: str | None = None,
+    context,
+    db,
+) -> ToolResult:
+    from RagChatbot.services.map_service import classify_navigation_mode
+
     destination = str(destination_description).strip()
     if category and category.casefold() not in destination.casefold():
         destination = f"{destination} {category}"
     if nearest and "nearest" not in destination.casefold() and "closest" not in destination.casefold():
         destination = f"nearest {destination}"
+    effective_mode = mode if mode in {"locate", "directions"} else classify_navigation_mode(original_query or destination)
     try:
-        data = calculate_navigation(f"where is {destination}", db=db, context=context)
+        data = calculate_navigation(destination, db=db, context=context, navigation_mode=effective_mode)
     except Exception:
         data = {
             "intent": "NAVIGATIONAL",
@@ -328,6 +343,6 @@ def _handle_navigation(*, destination_description: str, category: str | None = N
         kind="navigation",
         answer=(data or {}).get("answer") or "Please tell me the unique destination you want to reach.",
         navigation=data,
-        intent="NAVIGATION_CONFIRMATION" if (data or {}).get("confirmation_required") else "NAVIGATIONAL",
+        intent="NAVIGATION_CONFIRMATION" if (data or {}).get("confirmation_required") else str((data or {}).get("intent") or "NAVIGATIONAL"),
         access_granted=True,
     )

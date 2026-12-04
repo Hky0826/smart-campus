@@ -735,9 +735,22 @@ Item {
                 color: "#ffffff"
                 border.width: 1
                 border.color: "#cbd5e1"
-                visible: root.currentNavigation !== null && root.currentNavigation !== undefined && Object.keys(root.currentNavigation).length > 0
+                readonly property var navInstructions: (root.currentNavigation && root.currentNavigation.instructions) ? root.currentNavigation.instructions : []
+                readonly property bool hasActiveRoute: root.currentNavigation !== null
+                    && root.currentNavigation !== undefined
+                    && Object.keys(root.currentNavigation).length > 0
+                    && (navInstructions.length > 0 || visualisations.length > 0 || hasQr)
+                visible: hasActiveRoute
                 implicitHeight: navCol.implicitHeight + 20
                 height: visible ? implicitHeight : 0
+
+                Connections {
+                    target: root
+                    function onCurrentNavigationChanged() {
+                        navCard.showMapGuide = false
+                        navCard.activeFloorIndex = 0
+                    }
+                }
 
                 // Indigo left border accent strip
                 Rectangle {
@@ -838,12 +851,42 @@ Item {
                             }
                         }
 
+                        // Finish / Dismiss Navigation Button
+                        Rectangle {
+                            id: finishNavBtn
+                            radius: 6
+                            color: finishNavMouse.pressed ? "#047857" : (finishNavMouse.containsMouse ? "#059669" : "#ecfdf5")
+                            border.width: 1
+                            border.color: "#10b981"
+                            implicitWidth: finishNavText.implicitWidth + 14
+                            implicitHeight: 22
+
+                            Text {
+                                id: finishNavText
+                                anchors.centerIn: parent
+                                text: "✓ Done"
+                                font.pixelSize: 9
+                                font.bold: true
+                                color: (finishNavMouse.pressed || finishNavMouse.containsMouse) ? "#ffffff" : "#047857"
+                            }
+
+                            MouseArea {
+                                id: finishNavMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    root.dismissNavigationRequested()
+                                }
+                            }
+                        }
+
                         // Dismiss Navigation Button
                         Rectangle {
                             id: dismissNavBtn
-                            width: 20
-                            height: 20
-                            radius: 10
+                            width: 22
+                            height: 22
+                            radius: 11
                             color: dismissNavMouse.pressed ? "#cbd5e1" : (dismissNavMouse.containsMouse ? "#e2e8f0" : "#f1f5f9")
                             border.width: 1
                             border.color: "#cbd5e1"

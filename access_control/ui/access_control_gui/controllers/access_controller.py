@@ -428,6 +428,25 @@ class AccessController(QObject):
                     logger.info("Chatbot EXIT intent received in %s, exiting chat.", name)
                     self.exitChat()
                     return
+                if name == "chat-message":
+                    nav_source = payload.get("response") if isinstance(payload.get("response"), dict) else payload
+                    nav_obj = nav_source.get("navigation") if isinstance(nav_source, dict) else None
+                    nav_instructions = nav_source.get("instructions") if isinstance(nav_source, dict) else None
+                    if isinstance(nav_obj, dict) and (
+                        nav_obj.get("instructions")
+                        or nav_obj.get("visualisations")
+                        or nav_obj.get("qr_session")
+                    ):
+                        merged_nav = dict(nav_obj)
+                        if "navigation_target" not in merged_nav and nav_source.get("navigation_target"):
+                            merged_nav["navigation_target"] = nav_source["navigation_target"]
+                        if "route_summary" not in merged_nav and nav_source.get("route_summary"):
+                            merged_nav["route_summary"] = nav_source["route_summary"]
+                        self._chatbot._on_navigation(merged_nav)
+                    elif isinstance(nav_instructions, list) and nav_instructions:
+                        self._chatbot._on_navigation(dict(nav_source))
+                    else:
+                        self._chatbot.clearNavigation()
                 gui_latency_ms = (time.monotonic() - self._chat_message_start_mono) * 1000.0 if self._chat_message_start_mono > 0 else None
                 edge_timing.log_receive("GUI_MESSAGE_RECEIVE", duration_ms=gui_latency_ms)
                 session = payload.get("session")

@@ -48,6 +48,9 @@ from RagChatbot.services.chat_service import (
     _confirmed_navigation_label,
     _greeting_name,
     _rag_cache_key,
+    _should_fallback_nav_to_rag,
+    is_navigation_dismiss_query,
+    is_polite_ack_query,
     resolve_pending_nav_offer,
     store_pending_nav_offer,
 )
@@ -130,6 +133,17 @@ def _citation(chunk) -> dict[str, Any]:
     ).model_dump(mode="json")
 
 
+def _has_route_ui_payload(nav_data: dict[str, Any] | None) -> bool:
+    if not isinstance(nav_data, dict):
+        return False
+    return bool(
+        nav_data.get("instructions")
+        or nav_data.get("visualisations")
+        or nav_data.get("qr_session")
+        or (isinstance(nav_data.get("navigation"), dict) and nav_data["navigation"].get("instructions"))
+    )
+
+
 def _result(
     *,
     status: str,
@@ -147,6 +161,7 @@ def _result(
     query_id: int | None = None,
     response_scope: str = "DOCUMENT",
     authentication_required: bool = False,
+    clear_navigation: bool = False,
 ) -> dict[str, Any]:
     """Build the closed response envelope returned to Live."""
     return {
@@ -162,6 +177,7 @@ def _result(
         "citations": citations or [],
         "grounded_context": grounded_context,
         "navigation": navigation,
+        "clear_navigation": clear_navigation,
         "options": options or [],
         "error_message": error_message,
         "query_id": query_id,
@@ -335,8 +351,10 @@ def process_user_request(
         re.IGNORECASE,
     )
 
-    # Check pending opt-in navigation offer from an appointment location lookup
-    offer_decision, offered_label = resolve_pending_nav_offer(sanitized, resolved_session_id, user_id)
+    # Check pending opt-in navigation offer (from location lookup or appointment lookup)
+    offer_decision, offered_label = resolve_pending_nav_offer(
+        sanitized, resolved_session_id, user_id, device_id=device_id
+    )
     if offer_decision == "decline":
         return _fixed_response(
             "No problem. Let me know if you need anything else.",
@@ -346,11 +364,14 @@ def process_user_request(
             user_id,
             db,
             intent="NAVIGATION_DECLINED",
+            clear_navigation=True,
         )
     if offer_decision == "confirm" and offered_label:
         from RagChatbot.services.map_service import calculate_navigation
         try:
-            navigation_data = calculate_navigation(f"where is {offered_label}", db=db, context=context)
+            navigation_data = calculate_navigation(
+                offered_label, db=db, context=context, navigation_mode="directions"
+            )
         except Exception as exc:
             logger.warning("Live navigation routing failed: %s", type(exc).__name__)
             navigation_data = None
@@ -363,21 +384,72 @@ def process_user_request(
             user_id,
             db,
             intent="NAVIGATIONAL",
-            navigation=navigation_data,
+            navigation=navigation_data if _has_route_ui_payload(navigation_data) else None,
             options=(navigation_data or {}).get("options"),
         )
 
-    # Check appointment-gated person location before room navigation steals "where is <name>"
-    person_loc_route = parse_personal_intent(sanitized, db=db)
+    # Explicit voice/text navigation completion or dismissal ("finish navigation", "close map", etc.)
+    if is_navigation_dismiss_query(sanitized):
+        return _fixed_response(
+            "Navigation cleared. Let me know if you need help with anything else.",
+            "NAVIGATIONAL",
+            sanitized,
+            resolved_session_id,
+            user_id,
+            db,
+            intent="NAVIGATION_CLEARED",
+            clear_navigation=True,
+        )
 
-    # Navigation, Greetings, and Out-of-Scope queries are resolved deterministically before calling any model.
+    # Check if user is confirming or selecting a candidate from the previous navigation prompt
+    confirmed_nav = _confirmed_navigation_label(sanitized, db, resolved_session_id, chat_history=chat_history)
+    if confirmed_nav:
+        from RagChatbot.services.map_service import calculate_navigation
+        try:
+            navigation_data = calculate_navigation(
+                confirmed_nav, db=db, context=context, navigation_mode="directions"
+            )
+        except Exception as exc:
+            logger.warning("Live navigation confirmation routing failed: %s", type(exc).__name__)
+            navigation_data = None
+        answer = (navigation_data or {}).get("answer") or "Please tell me the unique destination you want to reach."
+        return _fixed_response(
+            answer,
+            "NAVIGATIONAL",
+            sanitized,
+            resolved_session_id,
+            user_id,
+            db,
+            intent="NAVIGATION_CONFIRMATION" if (navigation_data or {}).get("confirmation_required") else "NAVIGATIONAL",
+            navigation=navigation_data if _has_route_ui_payload(navigation_data) else None,
+            options=(navigation_data or {}).get("options"),
+        )
+
+    # Polite standalone acknowledgments ("thank you", "got it", "okay thanks")
+    if is_polite_ack_query(sanitized):
+        return _fixed_response(
+            "You're welcome! Let me know if there's anything else I can help you with.",
+            "GREETING",
+            sanitized,
+            resolved_session_id,
+            user_id,
+            db,
+            intent="CONVERSATIONAL_ACK",
+            clear_navigation=True,
+        )
+
+    # Check ALL personal intents (appointments, timetable, courses, profile, participant location)
+    # BEFORE room navigation or fast_voice UNIVERSITY_INFO bypass can hijack them.
+    personal_intent_route = parse_personal_intent(sanitized, db=db)
+
+    # Navigation, Greetings, Personal, and Out-of-Scope queries are resolved deterministically before calling any model.
     local_route = classify_query(sanitized, db=db)
-    if person_loc_route.intent == PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION:
+    if personal_intent_route.intent != PersonalIntent.UNKNOWN:
         classification = {
             "safe": True,
             "scope": "PERSONAL",
             "route": "PERSONAL",
-            "intent": PersonalIntent.APPOINTMENT_PARTICIPANT_LOCATION.value,
+            "intent": personal_intent_route.intent.value,
             "reason": None,
             "clarification_question": None,
         }
@@ -522,7 +594,9 @@ def process_user_request(
         if personal_result is None:
             return _result(status="error", route="PERSONAL", intent=intent, query=sanitized, response_text="Personal campus information is temporarily unavailable. Please try again later.", exact_response=True, error_message="Personal route returned no result.", response_scope="PERSONAL")
         if personal_result.navigation_offer is not None:
-            store_pending_nav_offer(resolved_session_id, user_id, personal_result.navigation_offer.label)
+            store_pending_nav_offer(
+                resolved_session_id, user_id, personal_result.navigation_offer.label, device_id=device_id
+            )
         query_id = None
         if resolved_session_id is not None and user_id is not None:
             if fast_voice:
@@ -610,26 +684,44 @@ def process_user_request(
         confirmed = _confirmed_navigation_label(sanitized, db, resolved_session_id, chat_history=chat_history)
         try:
             navigation_data = calculate_navigation(
-                f"where is {confirmed}" if confirmed else sanitized,
+                confirmed if confirmed else sanitized,
                 db=db,
                 context=context,
+                navigation_mode="directions" if confirmed else None,
             )
         except Exception as exc:
             logger.warning("Live navigation routing failed: %s", type(exc).__name__)
             navigation_data = None
-        answer = (navigation_data or {}).get("answer") or "Please tell me the unique destination you want to reach."
-        nav_options = (navigation_data or {}).get("options")
-        return _fixed_response(
-            answer,
-            "NAVIGATIONAL",
-            sanitized,
-            resolved_session_id,
-            user_id,
-            db,
-            intent="NAVIGATION_CONFIRMATION" if (navigation_data or {}).get("confirmation_required") else "NAVIGATIONAL",
-            navigation=navigation_data,
-            options=nav_options,
-        )
+
+        if _should_fallback_nav_to_rag(sanitized, navigation_data):
+            # Non-spatial "where/find" question (e.g. "where can I apply for a scholarship?")
+            # — fall through cleanly to UNIVERSITY_INFO document retrieval.
+            route = "UNIVERSITY_INFO"
+        else:
+            nav_offer = (navigation_data or {}).get("navigation_offer")
+            if isinstance(nav_offer, dict) and nav_offer.get("label"):
+                store_pending_nav_offer(
+                    resolved_session_id, user_id, nav_offer["label"], device_id=device_id
+                )
+            answer = (navigation_data or {}).get("answer") or "Please tell me the unique destination you want to reach."
+            nav_options = (navigation_data or {}).get("options")
+            nav_intent = (
+                "NAVIGATION_CONFIRMATION"
+                if (navigation_data or {}).get("confirmation_required")
+                else str((navigation_data or {}).get("intent") or "NAVIGATIONAL")
+            )
+            return _fixed_response(
+                answer,
+                "NAVIGATIONAL",
+                sanitized,
+                resolved_session_id,
+                user_id,
+                db,
+                intent=nav_intent,
+                navigation=navigation_data if _has_route_ui_payload(navigation_data) else None,
+                options=nav_options,
+                clear_navigation=not _has_route_ui_payload(navigation_data),
+            )
 
     if route == "UNCLEAR":
         answer = classification["clarification_question"] or "Could you please clarify what university information you are looking for?"
@@ -791,6 +883,7 @@ def _fixed_response(
     intent: str | None = None,
     navigation: dict[str, Any] | None = None,
     options: list[str] | None = None,
+    clear_navigation: bool = False,
 ) -> dict[str, Any]:
     query_id = None
     if session_id is not None:
@@ -816,4 +909,5 @@ def _fixed_response(
         navigation=navigation,
         options=options,
         query_id=query_id,
+        clear_navigation=clear_navigation,
     )

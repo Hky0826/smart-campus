@@ -171,7 +171,10 @@ def parse_personal_intent(query: str, *, now=None, db=None) -> PersonalRoute:
         intent = PersonalIntent.PROFILE
     elif re.search(r"\b(course|courses|cause|causes|enrol|enrolled|classes?\s+am\s+i\s+taking)\b", text) and not re.search(r"\b(class|timetable|schedule|lecture)\b", text):
         intent = PersonalIntent.COURSES
-    elif re.search(r"\b(appointment|appointments|meeting|meetings)\b", text):
+    elif re.search(r"\b(appointment|appointments|meeting|meetings)\b", text) and not re.search(
+        r"\b(?:make|book|schedule|create|set\s+up|arrange|request|apply\s+for)\s+(?:an?\s+|a\s+new\s+)?(?:appointment|meeting)\b",
+        text,
+    ):
         intent = PersonalIntent.NEXT_APPOINTMENT if (scope == DateScope.NEXT or location) else PersonalIntent.APPOINTMENTS
     elif re.search(r"\b(next\s+class|next\s+lecture|upcoming\s+class|upcoming\s+lecture)\b", text):
         intent = PersonalIntent.LOCATION if location else PersonalIntent.NEXT_CLASS

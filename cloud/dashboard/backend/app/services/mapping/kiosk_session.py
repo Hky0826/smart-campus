@@ -307,6 +307,15 @@ def render_mobile_route_html(session: dict | None, token: str) -> tuple[int, str
         <div class="bg-slate-50 p-2 rounded-xl border border-slate-200/80"><div class="text-[9px] text-slate-500 uppercase font-semibold">Steps</div><div class="text-sm font-bold text-slate-800 mt-0.5">{len(instructions)}</div></div>
       </div>
     </div>
+    <div id="navigation-finished-card" class="hidden bg-white p-6 rounded-2xl border border-emerald-200 shadow-sm text-center flex-col items-center gap-3">
+      <div class="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto text-2xl font-bold">✓</div>
+      <div>
+        <h2 class="text-base font-bold text-slate-900">Navigation Complete</h2>
+        <p class="text-xs text-slate-600 mt-1">You have arrived at <span class="font-semibold text-slate-800">{dest_label}</span>.</p>
+      </div>
+      <button type="button" onclick="reopenNavigation()" class="mt-1 px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold border border-slate-200 transition-colors">Review Route</button>
+    </div>
+    <div id="active-navigation-ui" class="flex flex-col gap-3">
     {floor_buttons_html}
     <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm flex flex-col">
       <div class="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between text-xs bg-slate-50">
@@ -328,6 +337,8 @@ def render_mobile_route_html(session: dict | None, token: str) -> tuple[int, str
         <span id="step-progress" class="text-[9px] text-teal-700 font-semibold bg-teal-50 px-2 py-0.5 rounded border border-teal-100">0 of {len(instructions)} Done</span>
       </div>
       <div class="flex flex-col gap-2 mt-1">{steps_html}</div>
+      <button type="button" id="finish-nav-btn" onclick="finishNavigation()" class="mt-2 w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors">✓ Finish Navigation</button>
+    </div>
     </div>
     <div class="text-center text-[10px] text-slate-400 py-3">Smart Campus Navigation · Companion Mobile View</div>
   </div>
@@ -374,9 +385,34 @@ def render_mobile_route_html(session: dict | None, token: str) -> tuple[int, str
       }}, {{ passive: true }});
       viewport.addEventListener('touchend', () => {{ isDragging = false; }});
     }}
+    function finishNavigation() {{
+      const activeUi = document.getElementById('active-navigation-ui');
+      const doneCard = document.getElementById('navigation-finished-card');
+      if (activeUi) activeUi.classList.add('hidden');
+      if (doneCard) {{ doneCard.classList.remove('hidden'); doneCard.classList.add('flex'); }}
+    }}
+    function reopenNavigation() {{
+      const activeUi = document.getElementById('active-navigation-ui');
+      const doneCard = document.getElementById('navigation-finished-card');
+      if (activeUi) activeUi.classList.remove('hidden');
+      if (doneCard) {{ doneCard.classList.add('hidden'); doneCard.classList.remove('flex'); }}
+    }}
     function toggleStep(idx, fpId) {{
       const c = document.getElementById('chk-' + idx);
-      if (c) {{ c.checked = !c.checked; let done = 0; for (let i = 0; i < totalSteps; i++) {{ const el = document.getElementById('chk-' + i); if (el && el.checked) done++; }} const p = document.getElementById('step-progress'); if (p) p.innerText = done + ' of ' + totalSteps + ' Done'; }}
+      if (c) {{
+        c.checked = !c.checked;
+        let done = 0;
+        for (let i = 0; i < totalSteps; i++) {{
+          const el = document.getElementById('chk-' + i);
+          if (el && el.checked) done++;
+        }}
+        const p = document.getElementById('step-progress');
+        if (p) p.innerText = done + ' of ' + totalSteps + ' Done';
+        if (totalSteps > 0 && done === totalSteps) {{
+          finishNavigation();
+          return;
+        }}
+      }}
       if (fpId && String(fpId) !== String(activeFloorId)) switchFloor(fpId);
     }}
     updateBadge();

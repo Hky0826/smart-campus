@@ -159,10 +159,10 @@ def _greeting_name(context) -> str:
     return " ".join(str(getattr(context, "given_name", "") or "").split())
 
 
-def _navigation_for_query(query: str, db: Session, context):
+def _navigation_for_query(query: str, db: Session, context, *, navigation_mode: str | None = None):
     from RagChatbot.services.map_service import calculate_navigation
     try:
-        return calculate_navigation(query, db=db, context=context)
+        return calculate_navigation(query, db=db, context=context, navigation_mode=navigation_mode)
     except Exception as exc:
         logger.info("Navigation adapter could not calculate a route: %s", type(exc).__name__)
         return None
@@ -173,7 +173,68 @@ def _navigation_intent(navigation_data: dict | None) -> str | None:
         return None
     if navigation_data.get("confirmation_required"):
         return "NAVIGATION_CONFIRMATION"
+    if navigation_data.get("intent"):
+        return str(navigation_data["intent"])
     return "NAVIGATIONAL"
+
+
+_PHYSICAL_PLACE_HINT_RE = re.compile(
+    r"\b(?:lab|labs|laboratory|room|rooms|hall|office|offices|building|block|floor|level|"
+    r"toilet|toilets|washroom|restroom|bathroom|canteen|cafeteria|cafe|food|library|"
+    r"lift|elevator|stair|stairs|stairwell|entrance|exit|reception|cashier|clinic|"
+    r"parking|hostel|auditorium|classroom|studio|counter|desk|corridor|lounge|hub|centre|center|"
+    r"tandas|kantin|makmal|perpustakaan|bilik|dewan|lif|tangga)\b"
+    r"|(?:实验室|图书馆|食堂|餐厅|洗手间|厕所|电梯|楼梯|教室|课室|办公室|前台)",
+    re.IGNORECASE,
+)
+
+
+def _should_fallback_nav_to_rag(query: str, nav_data: dict | None) -> bool:
+    """Return True when a 'where/find' query found no mapped node and looks informational rather than spatial."""
+    if not nav_data or not nav_data.get("not_found"):
+        return False
+    if nav_data.get("navigation_mode") == "directions":
+        return False
+    if _PHYSICAL_PLACE_HINT_RE.search(query or ""):
+        return False
+    # Short queries like "where is XYZ?" (<= 4 words) are still likely asking for a campus room;
+    # longer natural questions like "where can I apply for a scholarship?" or "find out about fees"
+    # belong in document RAG.
+    words = [w for w in re.split(r"\s+", (query or "").strip()) if w]
+    if len(words) <= 4:
+        return False
+    return True
+
+
+_NAV_DISMISS_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:please\s+)?(?:finish|finished|end|stop|cancel|close|hide|dismiss|clear)\s+(?:the\s+)?(?:navigation|directions?|map|route|guide)"
+    r"|(?:i(?:'m|’m|\s+am)\s+)?done\s+(?:with\s+)?(?:navigating|navigation|the\s+map|the\s+directions?)"
+    r"|i(?:'ve|’ve|\s+have)?\s+(?:arrived|reached|found\s+it|got\s+the\s+directions?)"
+    r"|(?:tutup|sembunyikan|selesai|tamat)\s+(?:peta|navigasi|arahan)"
+    r"|(?:关闭|隐藏|结束|完成|取消)(?:导航|地图|路线)"
+    r")\s*[.!。！]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_navigation_dismiss_query(query: str) -> bool:
+    return bool(_NAV_DISMISS_RE.match(query or ""))
+
+
+_POLITE_ACK_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:thank\s+you(?:\s+(?:very\s+much|so\s+much))?|thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much))?)"
+    r"|(?:(?:ok|okay|alright|cool|great|awesome|got\s+it|understood)(?:[\s,]+(?:thank\s+you|thanks|got\s+it))?)"
+    r"|(?:terima\s+kasih(?:\s+banyak)?|baik|faham)"
+    r"|(?:谢谢|谢谢你|多谢|好的谢谢|明白了|知道了)"
+    r")\s*[.!。！]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_polite_ack_query(query: str) -> bool:
+    return bool(_POLITE_ACK_RE.match(query or ""))
 
 
 _ORDINAL_MAP: dict[str, int] = {
@@ -200,25 +261,45 @@ _ORDINAL_MAP: dict[str, int] = {
 }
 
 
-_PENDING_NAV_OFFERS: dict[tuple[int | None, int | None], tuple[float, str]] = {}
+_PENDING_NAV_OFFERS: dict[tuple[int | None, int | None, str | None], tuple[float, str]] = {}
 _PENDING_NAV_OFFERS_LOCK = Lock()
 _PENDING_NAV_OFFER_TTL_SECONDS = 300.0
 
 _NAV_OFFER_AFFIRMATIVE_RE = re.compile(
-    r"^\s*(?:yes|yeah|yep|sure|ok|okay|please|yes[\s,]+please|yes[\s,]+navigate(?:\s+there)?|navigate(?:\s+there)?|take\s+me\s+there|show\s+me\s+(?:the\s+)?(?:way|directions?|route)|directions?\s+please|go\s+ahead|proceed|ya|boleh|好的|好|是的|带我去)\s*[.!。！]?\s*$",
+    r"^\s*(?:"
+    r"yes|yeah|yep|yup|sure|ok|okay|please|yes[\s,]+please"
+    r"|yes[\s,]+(?:show\s+(?:me\s+)?(?:the\s+)?directions?|give\s+me\s+directions?|navigate(?:\s+there)?|take\s+me\s+there|guide\s+me(?:\s+there)?)"
+    r"|(?:show\s+(?:me\s+)?(?:the\s+)?(?:way|directions?|route)|give\s+me\s+(?:the\s+)?directions?|directions?(?:\s+please)?)"
+    r"|navigate(?:\s+there)?|take\s+me\s+there|guide\s+me(?:\s+there)?|go\s+ahead|proceed"
+    r"|ya|boleh|tunjukkan\s+jalan|好的|好|是的|带我去|要|请导航|怎么走"
+    r")\s*[.!。！]?\s*$",
     re.IGNORECASE,
 )
 
 _NAV_OFFER_NEGATIVE_RE = re.compile(
-    r"^\s*(?:no|nope|nah|no[\s,]+thanks|no[\s,]+thank\s+you|no\s+need|not\s+now|cancel|never\s*mind|it'?s\s+ok(?:ay)?|tidak|tak\s+perlu|不用|不用了|不要|不了)\s*[.!。！]?\s*$",
+    r"^\s*(?:no|nope|nah|no[\s,]+thanks|no[\s,]+thank\s+you|no\s+need|not\s+now|cancel|never\s*mind|it'?s\s+ok(?:ay)?|i'?m\s+good|that'?s\s+fine|just\s+asking|i\s+know\s+the\s+way|tidak|tak\s+perlu|不用|不用了|不要|不了)\s*[.!。！]?\s*$",
     re.IGNORECASE,
 )
 
 
-def store_pending_nav_offer(session_id: int | None, user_id: int | None, label: str | None) -> None:
-    if not label or (session_id is None and user_id is None):
+def _pending_offer_key(session_id: int | None, user_id: int | None, device_id: str | None = None) -> tuple[int | None, int | None, str | None] | None:
+    if session_id is not None or user_id is not None:
+        return (session_id, user_id, None)
+    if device_id:
+        return (None, None, str(device_id))
+    return None
+
+
+def store_pending_nav_offer(
+    session_id: int | None,
+    user_id: int | None,
+    label: str | None,
+    *,
+    device_id: str | None = None,
+) -> None:
+    key = _pending_offer_key(session_id, user_id, device_id)
+    if not label or key is None:
         return
-    key = (session_id, user_id)
     now = time.monotonic()
     with _PENDING_NAV_OFFERS_LOCK:
         # Evict expired entries lazily
@@ -228,25 +309,37 @@ def store_pending_nav_offer(session_id: int | None, user_id: int | None, label: 
         _PENDING_NAV_OFFERS[key] = (now, label.strip())
 
 
-def resolve_pending_nav_offer(query: str, session_id: int | None, user_id: int | None) -> tuple[str | None, str | None]:
-    if session_id is None and user_id is None:
+def resolve_pending_nav_offer(
+    query: str,
+    session_id: int | None,
+    user_id: int | None,
+    *,
+    device_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    keys = []
+    primary = _pending_offer_key(session_id, user_id, device_id)
+    if primary is not None:
+        keys.append(primary)
+    if device_id and (None, None, str(device_id)) not in keys:
+        keys.append((None, None, str(device_id)))
+    if not keys:
         return None, None
-    key = (session_id, user_id)
     now = time.monotonic()
     with _PENDING_NAV_OFFERS_LOCK:
-        entry = _PENDING_NAV_OFFERS.get(key)
-        if not entry:
-            return None, None
-        ts, label = entry
-        if now - ts > _PENDING_NAV_OFFER_TTL_SECONDS:
-            _PENDING_NAV_OFFERS.pop(key, None)
-            return None, None
-        if _NAV_OFFER_AFFIRMATIVE_RE.match(query or ""):
-            _PENDING_NAV_OFFERS.pop(key, None)
-            return "confirm", label
-        if _NAV_OFFER_NEGATIVE_RE.match(query or ""):
-            _PENDING_NAV_OFFERS.pop(key, None)
-            return "decline", None
+        for key in keys:
+            entry = _PENDING_NAV_OFFERS.get(key)
+            if not entry:
+                continue
+            ts, label = entry
+            if now - ts > _PENDING_NAV_OFFER_TTL_SECONDS:
+                _PENDING_NAV_OFFERS.pop(key, None)
+                continue
+            if _NAV_OFFER_AFFIRMATIVE_RE.match(query or ""):
+                _PENDING_NAV_OFFERS.pop(key, None)
+                return "confirm", label
+            if _NAV_OFFER_NEGATIVE_RE.match(query or ""):
+                _PENDING_NAV_OFFERS.pop(key, None)
+                return "decline", None
     return None, None
 
 
@@ -699,7 +792,9 @@ def process_chat(
     # 2. Check query router locally (~2ms regex)
     # 3. For greetings, capabilities, and out-of-scope queries: return fast response immediately
     # 4. For direct university RAG: check response cache, then skip the slow LLM planner entirely
-    offer_decision, offered_label = resolve_pending_nav_offer(sanitized_query, session_id, user_id)
+    offer_decision, offered_label = resolve_pending_nav_offer(
+        sanitized_query, session_id, user_id, device_id=request.device_id
+    )
     if offer_decision == "decline":
         response_time_ms = int((time.monotonic() - start_time) * 1000)
         return ChatResponse(
@@ -710,11 +805,35 @@ def process_chat(
             response_time_ms=response_time_ms,
             query_id=None,
             intent="NAVIGATION_DECLINED",
-            response_scope="PERSONAL",
+            response_scope="FACILITY",
+        )
+    if is_navigation_dismiss_query(sanitized_query):
+        response_time_ms = int((time.monotonic() - start_time) * 1000)
+        return ChatResponse(
+            answer="Navigation cleared. Let me know if you need help with anything else.",
+            citations=[],
+            access_granted=True,
+            status_message=None,
+            response_time_ms=response_time_ms,
+            query_id=None,
+            intent="NAVIGATION_CLEARED",
+            response_scope="FACILITY",
         )
     confirmation_context = offered_label if offer_decision == "confirm" else _confirmed_navigation_label(
         sanitized_query, db, session_id, chat_history=chat_history
     )
+    if confirmation_context is None and is_polite_ack_query(sanitized_query):
+        response_time_ms = int((time.monotonic() - start_time) * 1000)
+        return ChatResponse(
+            answer="You're welcome! Let me know if there's anything else I can help you with.",
+            citations=[],
+            access_granted=True,
+            status_message=None,
+            response_time_ms=response_time_ms,
+            query_id=None,
+            intent="CONVERSATIONAL_ACK",
+            response_scope="DOCUMENT",
+        )
     personal_intent_result = parse_personal_intent(sanitized_query, db=db)
     detected_lang = detect_query_language(sanitized_query)
     is_non_english = detected_lang != "en"
@@ -724,7 +843,9 @@ def process_chat(
         personal_res = handle_personal_request(personal_intent_result, context, db)
         if personal_res is not None:
             if personal_res.navigation_offer is not None:
-                store_pending_nav_offer(session_id, user_id, personal_res.navigation_offer.label)
+                store_pending_nav_offer(
+                    session_id, user_id, personal_res.navigation_offer.label, device_id=request.device_id
+                )
             response_time_ms = int((time.monotonic() - start_time) * 1000)
             query_id = None
             if session_id is not None and user_id is not None:
@@ -757,17 +878,27 @@ def process_chat(
                 response_scope=personal_res.response_scope,
                 personal_intent=personal_res.intent.value,
                 authentication_required=personal_res.authentication_required,
+                options=list(personal_res.options or ()),
             )
 
     # Fast-path 1: Direct in-memory & dense vector navigation (instant <50ms response)
     from RagChatbot.services.map_service import is_navigation_query
     direct_nav = None
     if confirmation_context is not None:
-        direct_nav = _navigation_for_query(confirmation_context, db, context)
-    elif is_navigation_query(sanitized_query, db=db):
+        direct_nav = _navigation_for_query(
+            confirmation_context, db, context, navigation_mode="directions"
+        )
+    elif personal_intent_result.intent == PersonalIntent.UNKNOWN and is_navigation_query(sanitized_query, db=db):
         direct_nav = _navigation_for_query(sanitized_query, db, context)
+        if _should_fallback_nav_to_rag(sanitized_query, direct_nav):
+            direct_nav = None
 
     if direct_nav and direct_nav.get("answer"):
+        nav_offer = direct_nav.get("navigation_offer")
+        if isinstance(nav_offer, dict) and nav_offer.get("label"):
+            store_pending_nav_offer(
+                session_id, user_id, nav_offer["label"], device_id=request.device_id
+            )
         response_time_ms = int((time.monotonic() - start_time) * 1000)
         logged = log_chatbot_interaction(
             db,
@@ -802,6 +933,7 @@ def process_chat(
             route_summary=direct_nav.get("route_summary"),
             instructions=direct_nav.get("instructions", []),
             visualisation=direct_nav.get("visualisation"),
+            options=list(direct_nav.get("options") or []),
             response_scope="FACILITY",
         )
 
@@ -1180,7 +1312,9 @@ def process_chat_stream(
     )
 
     # Step 2.5: Fast-path routing & cache check
-    offer_decision, offered_label = resolve_pending_nav_offer(sanitized_query, session_id, user_id)
+    offer_decision, offered_label = resolve_pending_nav_offer(
+        sanitized_query, session_id, user_id, device_id=request.device_id
+    )
     if offer_decision == "decline":
         response_time_ms = int((time.monotonic() - start_time) * 1000)
         decline_resp = ChatResponse(
@@ -1191,16 +1325,50 @@ def process_chat_stream(
             response_time_ms=response_time_ms,
             query_id=None,
             intent="NAVIGATION_DECLINED",
-            response_scope="PERSONAL",
+            response_scope="FACILITY",
         )
         for chunk in _split_stream_text(decline_resp.answer):
             yield _sse_event("chunk", {"text": chunk})
         yield _sse_event("done", decline_resp.model_dump(mode="json"))
         return
 
+    if is_navigation_dismiss_query(sanitized_query):
+        response_time_ms = int((time.monotonic() - start_time) * 1000)
+        clear_resp = ChatResponse(
+            answer="Navigation cleared. Let me know if you need help with anything else.",
+            citations=[],
+            access_granted=True,
+            status_message=None,
+            response_time_ms=response_time_ms,
+            query_id=None,
+            intent="NAVIGATION_CLEARED",
+            response_scope="FACILITY",
+        )
+        for chunk in _split_stream_text(clear_resp.answer):
+            yield _sse_event("chunk", {"text": chunk})
+        yield _sse_event("done", clear_resp.model_dump(mode="json"))
+        return
+
     confirmation_context = offered_label if offer_decision == "confirm" else _confirmed_navigation_label(
         sanitized_query, db, session_id, chat_history=chat_history
     )
+    if confirmation_context is None and is_polite_ack_query(sanitized_query):
+        response_time_ms = int((time.monotonic() - start_time) * 1000)
+        ack_resp = ChatResponse(
+            answer="You're welcome! Let me know if there's anything else I can help you with.",
+            citations=[],
+            access_granted=True,
+            status_message=None,
+            response_time_ms=response_time_ms,
+            query_id=None,
+            intent="CONVERSATIONAL_ACK",
+            response_scope="DOCUMENT",
+        )
+        for chunk in _split_stream_text(ack_resp.answer):
+            yield _sse_event("chunk", {"text": chunk})
+        yield _sse_event("done", ack_resp.model_dump(mode="json"))
+        return
+
     personal_intent_result = parse_personal_intent(sanitized_query, db=db)
     detected_lang = detect_query_language(sanitized_query)
     is_non_english = detected_lang != "en"
@@ -1210,7 +1378,9 @@ def process_chat_stream(
         personal_res = handle_personal_request(personal_intent_result, context, db)
         if personal_res is not None:
             if personal_res.navigation_offer is not None:
-                store_pending_nav_offer(session_id, user_id, personal_res.navigation_offer.label)
+                store_pending_nav_offer(
+                    session_id, user_id, personal_res.navigation_offer.label, device_id=request.device_id
+                )
             response_time_ms = int((time.monotonic() - start_time) * 1000)
             query_id = None
             if session_id is not None and user_id is not None:
@@ -1234,6 +1404,7 @@ def process_chat_stream(
                 response_scope=personal_res.response_scope,
                 personal_intent=personal_res.intent.value,
                 authentication_required=personal_res.authentication_required,
+                options=list(personal_res.options or ()),
             )
             for chunk in _split_stream_text(fast_resp.answer):
                 yield _sse_event("chunk", {"text": chunk})
@@ -1244,11 +1415,20 @@ def process_chat_stream(
     from RagChatbot.services.map_service import is_navigation_query
     direct_nav = None
     if confirmation_context is not None:
-        direct_nav = _navigation_for_query(confirmation_context, db, context)
-    elif is_navigation_query(sanitized_query, db=db):
+        direct_nav = _navigation_for_query(
+            confirmation_context, db, context, navigation_mode="directions"
+        )
+    elif personal_intent_result.intent == PersonalIntent.UNKNOWN and is_navigation_query(sanitized_query, db=db):
         direct_nav = _navigation_for_query(sanitized_query, db, context)
+        if _should_fallback_nav_to_rag(sanitized_query, direct_nav):
+            direct_nav = None
 
     if direct_nav and direct_nav.get("answer"):
+        nav_offer = direct_nav.get("navigation_offer")
+        if isinstance(nav_offer, dict) and nav_offer.get("label"):
+            store_pending_nav_offer(
+                session_id, user_id, nav_offer["label"], device_id=request.device_id
+            )
         response_time_ms = int((time.monotonic() - start_time) * 1000)
         logged = log_chatbot_interaction(
             db,
@@ -1274,6 +1454,7 @@ def process_chat_stream(
             route_summary=direct_nav.get("route_summary"),
             instructions=direct_nav.get("instructions", []),
             visualisation=direct_nav.get("visualisation"),
+            options=list(direct_nav.get("options") or []),
             response_scope="FACILITY",
         )
         for chunk in _split_stream_text(fast_resp.answer):

@@ -70,7 +70,7 @@ _CAPABILITY_PATTERN = re.compile(
 )
 
 _NAVIGATIONAL_PATTERN = re.compile(
-    r"\b(where\s+(?:is|are|can\s+i\s+(?:find|get))|can\s+you\s+tell\s+me\s+where|how\s+(?:do\s+i|can\s+i)\s+get\s+to|directions?\s+to|map\s+of|location\s+of|find\s+the\s+building|way\s+to|take\s+me\s+to|navigate\s+to|go\s+to|show\s+me\s+where|point\s+me\s+to)\b",
+    r"\b(where(?:'s|’s|\s+is|\s+are|\s+can\s+i\s+(?:find|get))|where\s+am\s+i|can\s+you\s+tell\s+me\s+where|tell\s+me\s+where|how\s+(?:do\s+i|can\s+i|to)\s+(?:get\s+to|go\s+to|reach)|directions?\s+to|map\s+of|location\s+of|find\s+the\s+building|way\s+to|take\s+me\s+to|navigate\s+to|guide\s+me\s+to|go\s+to|show\s+me\s+where|point\s+me\s+(?:to|toward|towards))\b",
     re.IGNORECASE,
 )
 

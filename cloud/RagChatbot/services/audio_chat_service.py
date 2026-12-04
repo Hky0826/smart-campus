@@ -872,7 +872,7 @@ def process_audio_chat_stream(
     confirmed_label = None
     if confirmed_label:
         from RagChatbot.services.map_service import calculate_navigation
-        navigation_data = calculate_navigation(f"where is {confirmed_label}", db=db, context=context)
+        navigation_data = calculate_navigation(confirmed_label, db=db, context=context, navigation_mode="directions")
         fast_answer = (navigation_data or {}).get("answer") or "I could not confirm that destination."
     elif route.category != "UNIVERSITY_INFO":
         if route.category == "GREETING":

@@ -12,7 +12,7 @@ def test_destination_text_removes_leading_article():
 
 
 def test_cashier_query_matches_stored_label(monkeypatch):
-    nodes = (SimpleNamespace(node_id=7, label="Cashier", floorplan_id=5, node_type="OFFICE", accessible=True, allowed_roles=frozenset()),)
+    nodes = (SimpleNamespace(node_id=7, label="Cashier", floorplan_id=5, node_type="OFFICE", accessible=True, allowed_roles=frozenset(), floor=1, building="TTS"),)
 
     def fake_snapshot(db):
         return map_service.MapSnapshot(nodes)
@@ -27,10 +27,19 @@ def test_cashier_query_matches_stored_label(monkeypatch):
     monkeypatch.setattr(map_service, "get_map_snapshot", fake_snapshot)
     monkeypatch.setattr(map_service, "_call_route_microservice", fake_call_microservice)
 
-    result = map_service.calculate_navigation("Where is the cashier?", db=object(), context=_context())
+    # Asking "Where is..." states the location and offers directions (without blasting steps)
+    locate_result = map_service.calculate_navigation("Where is the cashier?", db=object(), context=_context())
+    assert locate_result["navigation_target"]["label"] == "Cashier"
+    assert locate_result["navigation_mode"] == "locate"
+    assert "Level 1 in TTS" in locate_result["answer"]
+    assert "Would you like directions to Cashier?" in locate_result["answer"]
+    assert "instructions" not in locate_result
 
-    assert result["navigation_target"]["label"] == "Cashier"
-    assert result["answer"] == "Walk to the Cashier."
+    # Asking for directions returns full turn-by-turn instructions
+    dir_result = map_service.calculate_navigation("Directions to the cashier", db=object(), context=_context())
+    assert dir_result["navigation_target"]["label"] == "Cashier"
+    assert dir_result["navigation_mode"] == "directions"
+    assert dir_result["answer"] == "Walk to the Cashier."
 
 
 def test_toilet_query_returns_washroom_candidates(monkeypatch):
@@ -78,7 +87,7 @@ def test_corridor_nodes_are_not_navigation_destinations(monkeypatch):
 
 
 def test_single_compound_destination_auto_resolves(monkeypatch):
-    nodes = (SimpleNamespace(node_id=11, label="Boardroom 1", floorplan_id=5, node_type="HALL", accessible=True, allowed_roles=frozenset()),)
+    nodes = (SimpleNamespace(node_id=11, label="Boardroom 1", floorplan_id=5, node_type="HALL", accessible=True, allowed_roles=frozenset(), floor=2, building="TTS"),)
 
     monkeypatch.setattr(map_service, "get_map_snapshot", lambda db: map_service.MapSnapshot(nodes))
     monkeypatch.setattr(map_service, "_call_route_microservice", lambda **kwargs: {
@@ -87,8 +96,12 @@ def test_single_compound_destination_auto_resolves(monkeypatch):
         "visualisation": {},
     })
 
-    result = map_service.calculate_navigation("Where is the board room?", db=object(), context=_context())
+    locate = map_service.calculate_navigation("Where is the board room?", db=object(), context=_context())
+    assert locate["navigation_target"]["label"] == "Boardroom 1"
+    assert "Level 2 in TTS" in locate["answer"]
+    assert "Would you like directions to Boardroom 1?" in locate["answer"]
 
+    result = map_service.calculate_navigation("How do I get to the board room?", db=object(), context=_context())
     assert result["navigation_target"]["label"] == "Boardroom 1"
     assert result["route_summary"]["start_label"] == "Kiosk"
     assert "Walk to the Boardroom 1." in result["answer"]
@@ -275,4 +288,52 @@ def test_node_embedding_service_sync(monkeypatch):
     assert count == 1
     assert len(fake_db.added) == 1
     assert fake_db.added[0].node_id == 101
+
+
+def test_delta_lab_compound_label_natural_phrasings_and_typos(monkeypatch):
+    nodes = (
+        SimpleNamespace(node_id=1, label="Reception", floorplan_id=5, node_type="OFFICE", accessible=True, allowed_roles=frozenset(), floor=1, building="TTS"),
+        SimpleNamespace(node_id=200, label="ASB Main Entrance", floorplan_id=1, node_type="ENTRANCE", accessible=True, allowed_roles=frozenset(), floor=1, building="ASB"),
+        SimpleNamespace(node_id=213, label="Innovation Hub / Delta Lab", floorplan_id=2, node_type="CLASSROOM", accessible=True, allowed_roles=frozenset({"STUDENT", "ADMIN"}), floor=2, building="ASB"),
+    )
+    monkeypatch.setattr(map_service, "get_map_snapshot", lambda db: map_service.MapSnapshot(nodes))
+    monkeypatch.setattr(map_service, "_call_route_microservice", lambda **kwargs: {
+        "route_summary": {"start_node_id": kwargs["start_node_id"], "destination_label": "Innovation Hub / Delta Lab"},
+        "instructions": [{"instruction": f"Start from {kwargs['start_node_id']} and go to Delta Lab."}],
+        "visualisation": {},
+    })
+    ctx = _context(device_node_id=1, roles=("STUDENT",))
+
+    # All natural "where is" phrasings resolve and return location-first (no route blast)
+    for query in (
+        "Where is Delta lab?",
+        "Where is the Delta Lab located?",
+        "Tell me where is the Delta lab.",
+        "where's the Delta Lab",
+        "你好, 你知道Delta Lab 在哪里吗?",
+    ):
+        res = map_service.calculate_navigation(query, db=object(), context=ctx)
+        assert res["navigation_target"]["label"] == "Innovation Hub / Delta Lab", query
+        assert res["navigation_mode"] == "locate", query
+        assert "Level 2 in ASB" in res["answer"], query
+        assert "instructions" not in res, query
+
+    # ASR errors / typos trigger confirmation suggestion rather than failing
+    for typo in ("Where is the dental lab?", "Where is the delta let?", "where is delta lba"):
+        res = map_service.calculate_navigation(typo, db=object(), context=ctx)
+        assert res.get("confirmation_required") is True, typo
+        assert "Innovation Hub / Delta Lab" in res["answer"], typo
+
+    # "reach <dest> from <origin>" resolves origin building ASB and returns directions
+    from_asb = map_service.calculate_navigation("How do I reach Delta Lab from ASB?", db=object(), context=ctx)
+    assert from_asb["navigation_mode"] == "directions"
+    assert from_asb["route_summary"]["start_node_id"] == 200
+    assert from_asb["instructions"]
+
+    # Self-location inquiry ("where am I right now")
+    self_loc = map_service.calculate_navigation("where am I right now", db=object(), context=ctx)
+    assert self_loc["navigation_mode"] == "self_location"
+    assert "Reception" in self_loc["answer"]
+    assert "Level 1 in TTS" in self_loc["answer"]
+
 

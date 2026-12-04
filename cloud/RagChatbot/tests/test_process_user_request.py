@@ -96,11 +96,11 @@ def test_deterministic_injection_is_rejected_before_retrieval():
 
 
 def test_live_navigation_uses_shared_deterministic_resolver(monkeypatch):
-    nodes = (SimpleNamespace(node_id=7, label="Boardroom", floorplan_id=1, node_type="HALL", accessible=True, allowed_roles=frozenset()),)
+    nodes = (SimpleNamespace(node_id=7, label="Boardroom", floorplan_id=1, node_type="HALL", accessible=True, allowed_roles=frozenset(), floor=2, building="TTS"),)
 
     monkeypatch.setattr(map_service, "get_map_snapshot", lambda db: map_service.MapSnapshot(nodes))
     monkeypatch.setattr(map_service, "_call_route_microservice", lambda **kwargs: {
-        "route_summary": {"start_node_id": 1, "start_label": "Kiosk"},
+        "route_summary": {"start_node_id": 1, "start_label": "Kiosk", "destination_label": "Boardroom"},
         "instructions": [{"instruction": "Walk to the Boardroom."}],
         "visualisation": {},
     })
@@ -108,17 +108,77 @@ def test_live_navigation_uses_shared_deterministic_resolver(monkeypatch):
         patch.object(request_module, "resolve_auth_context", return_value=AuthenticatedChatContext(None, None)),
         patch.object(request_module.genai, "Client") as client,
     ):
-        result = request_module.process_user_request(
+        # Step 1: Asking "where is..." states location and offers directions (no map UI yet)
+        locate_res = request_module.process_user_request(
             transcript="Can you tell me where is the board room?",
             bearer_token=None,
-            device_id=None,
+            device_id="kiosk-test-1",
             session_id=None,
             db=MagicMock(),
         )
+        assert locate_res["route"] == "NAVIGATIONAL"
+        assert "Level 2 in TTS" in locate_res["response_text"]
+        assert "Would you like directions to Boardroom?" in locate_res["response_text"]
+        assert locate_res["navigation"] is None
+        assert "Yes, show directions" in locate_res["options"]
 
-    assert result["route"] == "NAVIGATIONAL"
-    assert result["response_text"] == "Walk to the Boardroom."
+        # Step 2: Confirming "Yes, show directions" calculates full turn-by-turn route
+        dir_res = request_module.process_user_request(
+            transcript="Yes, show directions",
+            bearer_token=None,
+            device_id="kiosk-test-1",
+            session_id=None,
+            db=MagicMock(),
+        )
+        assert dir_res["route"] == "NAVIGATIONAL"
+        assert dir_res["response_text"] == "Walk to the Boardroom."
+        assert dir_res["navigation"] is not None
+
+        # Step 3: Saying "finish navigation" clears navigation UI
+        clear_res = request_module.process_user_request(
+            transcript="finish navigation",
+            bearer_token=None,
+            device_id="kiosk-test-1",
+            session_id=None,
+            db=MagicMock(),
+        )
+        assert clear_res["intent"] == "NAVIGATION_CLEARED"
+        assert clear_res["clear_navigation"] is True
+        assert clear_res["navigation"] is None
     client.assert_not_called()
+
+
+def test_fast_voice_routes_personal_appointments_before_university_rag():
+    db = MagicMock()
+    auth_ctx = AuthenticatedChatContext(user_id=2, session_id=10, roles=("STUDENT",), authenticated=True)
+    fake_personal = SimpleNamespace(
+        answer="You have an appointment today at 14:00.",
+        access_granted=True,
+        status_message=None,
+        intent=request_module.PersonalIntent.APPOINTMENTS,
+        authentication_required=False,
+        navigation_target=None,
+        navigation_offer=None,
+        response_scope="PERSONAL",
+        options=(),
+    )
+    with (
+        patch.object(request_module, "resolve_auth_context", return_value=auth_ctx),
+        patch.object(request_module, "handle_personal_request", return_value=fake_personal) as mock_personal,
+        patch("RagChatbot.generation.live_fast_rag.live_fast_rag.process_voice_query") as mock_rag,
+    ):
+        res = request_module.process_user_request(
+            transcript="what appointments do I have today",
+            bearer_token="tok",
+            device_id="edge-1",
+            session_id=10,
+            db=db,
+            fast_voice=True,
+        )
+    assert res["route"] == "PERSONAL"
+    assert "appointment today" in res["response_text"]
+    mock_personal.assert_called_once()
+    mock_rag.assert_not_called()
 
 
 def test_process_user_request_fast_voice_routes_to_live_fast_rag():

@@ -697,6 +697,7 @@ async def live_websocket_chat(
     current_turn = [""]
     turn_start_mono = [0.0]
     first_audio_sent = [False]
+    ws_chat_history: list[dict[str, str]] = []
 
     async def on_transcript(transcript: str):
         if active:
@@ -792,6 +793,7 @@ async def live_websocket_chat(
                     session_id=session_id,
                     db=db,
                     fast_voice=True,
+                    chat_history=list(ws_chat_history[-6:]) if ws_chat_history else None,
                     auth_context=cached_auth_ctx if use_cached else None,
                     allowed_levels=cached_allowed_levels if use_cached else None,
                 )
@@ -855,6 +857,11 @@ async def live_websocket_chat(
             except BaseException:
                 pass
         rag_dur_ms = (time.monotonic() - t_tool_start) * 1000.0
+        answer_for_history = str(result.get("response_text") or result.get("answer") or "").strip()
+        if transcript and answer_for_history:
+            ws_chat_history.append({"user": transcript, "assistant": answer_for_history})
+            if len(ws_chat_history) > 8:
+                del ws_chat_history[:-8]
         cloud_timing.log_internal(
             "RAG_TOOL_CALL_COMPLETE",
             turn_id=current_turn[0],
@@ -873,27 +880,43 @@ async def live_websocket_chat(
                     "citations": result.get("citations", []),
                     "access_granted": result.get("access_granted", True),
                     "options": result.get("options", []),
+                    "clear_navigation": bool(result.get("clear_navigation", False)),
                     "turn_id": current_turn[0],
                     "server_sent_at": server_ts,
                 }
                 nav_data = result.get("navigation")
-                if nav_data:
-                    if isinstance(nav_data, dict):
-                        if "qr_session" not in nav_data and result.get("qr_session"):
-                            nav_data["qr_session"] = result["qr_session"]
-                        if "map_context" not in nav_data and result.get("map_context"):
-                            nav_data["map_context"] = result["map_context"]
-                        if "visualisations" not in nav_data and result.get("visualisations"):
-                            nav_data["visualisations"] = result["visualisations"]
+                has_route_ui = bool(
+                    isinstance(nav_data, dict)
+                    and (
+                        nav_data.get("instructions")
+                        or nav_data.get("visualisations")
+                        or nav_data.get("qr_session")
+                        or (isinstance(nav_data.get("navigation"), dict) and nav_data["navigation"].get("instructions"))
+                    )
+                )
+                if has_route_ui:
+                    if "qr_session" not in nav_data and result.get("qr_session"):
+                        nav_data["qr_session"] = result["qr_session"]
+                    if "map_context" not in nav_data and result.get("map_context"):
+                        nav_data["map_context"] = result["map_context"]
+                    if "visualisations" not in nav_data and result.get("visualisations"):
+                        nav_data["visualisations"] = result["visualisations"]
                     rag_payload["navigation"] = nav_data
                 await websocket.send_json({
                     "event": "rag_complete",
                     "data": rag_payload,
                 })
-                if nav_data:
+                if has_route_ui:
                     await websocket.send_json({
                         "event": "navigation",
                         "data": nav_data,
+                        "turn_id": current_turn[0],
+                        "server_sent_at": server_ts,
+                    })
+                elif result.get("clear_navigation") or result.get("route") != "NAVIGATIONAL":
+                    await websocket.send_json({
+                        "event": "navigation_clear",
+                        "data": {"reason": result.get("intent") or result.get("route") or "turn_completed"},
                         "turn_id": current_turn[0],
                         "server_sent_at": server_ts,
                     })

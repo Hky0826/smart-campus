@@ -142,3 +142,59 @@ def test_consecutive_turns_with_prefix_overlap_do_not_falsely_merge():
     assert messages[1]["content"] == "Hello"
     assert messages[2]["content"] == "Who are you?"
     assert messages[3]["content"] == "Hello world"
+
+
+def test_chat_message_updates_and_clears_navigation_card():
+    access, chat = setup_controllers()
+
+    nav_payload = {
+        "navigation_target": {"label": "Innovation Hub / Delta Lab"},
+        "route_summary": {"destination_label": "Innovation Hub / Delta Lab", "total_distance_m": 45},
+        "instructions": [{"instruction": "Start from Reception."}],
+    }
+    # Touch chip / text message returning directions populates nav card
+    access._on_worker_success("chat-message", {
+        "transcribed_input": "Yes, show directions",
+        "text_response": "Start from Reception.",
+        "navigation": nav_payload,
+        "instructions": nav_payload["instructions"],
+    })
+    assert chat.currentNavigation.get("instructions") == nav_payload["instructions"]
+
+    # Subsequent non-navigation message clears stale nav card
+    access._on_worker_success("chat-message", {
+        "transcribed_input": "Tell me about QIU",
+        "text_response": "Quest International University is located in Ipoh.",
+    })
+    assert chat.currentNavigation == {}
+
+
+def test_mobile_route_html_includes_finish_navigation_ui():
+    from app.services.mapping.kiosk_session import render_mobile_route_html
+
+    session = {
+        "navigation": {
+            "route_summary": {
+                "destination_label": "Innovation Hub / Delta Lab",
+                "start_label": "Reception",
+                "total_distance_m": 42,
+                "estimated_time_label": "1 min",
+            },
+            "instructions": [
+                {"instruction": "Start from Reception.", "floorplan_id": 1},
+                {"instruction": "Arrive at Delta Lab.", "floorplan_id": 2},
+            ],
+            "path": [{"floorplan_id": 1}, {"floorplan_id": 2}],
+            "visualisations": [],
+        },
+        "map_context": {
+            "1": {"building_name": "TTS", "floor_level": 1},
+            "2": {"building_name": "ASB", "floor_level": 2},
+        },
+    }
+    status_code, body = render_mobile_route_html(session, "a" * 48)
+    assert status_code == 200
+    assert "finishNavigation()" in body
+    assert "navigation-finished-card" in body
+    assert "active-navigation-ui" in body
+

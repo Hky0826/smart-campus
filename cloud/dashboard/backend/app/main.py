@@ -91,6 +91,32 @@ def load_vector_store():
         ensure_iam_governance_columns(db)
         vector_store.load_from_db(db)
 
+    # Populate missing campus node embeddings in a background thread so
+    # cross-lingual semantic place search works without slowing server startup.
+    try:
+        from RagChatbot.config import rag_settings
+        if rag_settings.GOOGLE_API_KEY:
+            import threading
+
+            def _bg_sync_node_embeddings():
+                try:
+                    from RagChatbot.services.node_embedding_service import sync_missing_node_embeddings
+                    from RagChatbot.services.map_service import get_map_snapshot
+                    with SessionLocal() as bg_db:
+                        created = sync_missing_node_embeddings(bg_db)
+                        if created > 0:
+                            get_map_snapshot(bg_db, force_refresh=True)
+                except Exception as exc:
+                    logger.debug("Background node embedding sync skipped: %s", exc)
+
+            threading.Thread(
+                target=_bg_sync_node_embeddings,
+                name="node-embedding-sync",
+                daemon=True,
+            ).start()
+    except Exception:
+        pass
+
 # CORS Middleware Configuration
 # Allows React frontend (e.g. running on Vite dev server port 5173) to consume APIs
 app.add_middleware(

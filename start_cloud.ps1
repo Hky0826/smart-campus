@@ -3,6 +3,8 @@ param(
     [switch]$Reload,
     [switch]$SkipNotificationWorker,
     [switch]$StartNotificationWorker,
+    [switch]$NoNgrok,
+    [string]$NgrokDomain = "",
     [int]$Port = 8000,
     [string]$BindAddress = "0.0.0.0"
 )
@@ -18,6 +20,113 @@ $envFile = Join-Path $repoRoot "cloud\dashboard\backend\.env"
 function Stop-WithMessage([string]$Message) {
     Write-Error $Message
     exit 1
+}
+
+function Get-ActiveNgrokHttpsUrl([int]$TargetPort) {
+    try {
+        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2 -ErrorAction Stop
+    } catch {
+        return $null
+    }
+    foreach ($tunnel in @($resp.tunnels)) {
+        if ($tunnel.proto -eq "https" -and $tunnel.public_url) {
+            $addr = [string]$tunnel.config.addr
+            if (-not $addr -or $addr -match "(^|:)$TargetPort$") {
+                return [string]$tunnel.public_url
+            }
+        }
+    }
+    return $null
+}
+
+function Start-NgrokTunnel([int]$TargetPort, [string]$Domain, [string]$RootDir) {
+    $existingUrl = Get-ActiveNgrokHttpsUrl -TargetPort $TargetPort
+    if ($existingUrl) {
+        return [pscustomobject]@{
+            Process         = $null
+            PublicUrl       = $existingUrl
+            StartedByScript = $false
+        }
+    }
+
+    try {
+        $existingApi = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2 -ErrorAction Stop
+        if ($existingApi) {
+            Write-Warning "Another ngrok agent is already active on port 4040 for a different target; skipping auto-start."
+            return $null
+        }
+    } catch {
+        # No active ngrok local API on 4040; proceed to start a new tunnel.
+    }
+
+    $ngrokCmd = Get-Command ngrok -ErrorAction SilentlyContinue
+    if (-not $ngrokCmd) {
+        Write-Warning "ngrok CLI was not found on PATH. Install it (e.g. 'winget install Ngrok.Ngrok') to enable remote access."
+        return $null
+    }
+
+    $runtimeDir = Join-Path $RootDir "runtime-data"
+    if (-not (Test-Path -LiteralPath $runtimeDir)) {
+        New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+    }
+    $ngrokLog = Join-Path $runtimeDir "ngrok.log"
+
+    $ngrokArgs = @("http", $TargetPort.ToString(), "--log", $ngrokLog, "--log-format", "logfmt")
+    if ($Domain -and $Domain.Trim()) {
+        $ngrokArgs += @("--url", $Domain.Trim())
+    }
+
+    Write-Host "Starting ngrok tunnel for port $TargetPort..." -ForegroundColor Cyan
+    $proc = Start-Process -FilePath $ngrokCmd.Source -ArgumentList $ngrokArgs -WindowStyle Hidden -PassThru
+
+    $publicUrl = $null
+    for ($attempt = 1; $attempt -le 30; $attempt++) {
+        if ($proc.HasExited) {
+            $tail = if (Test-Path -LiteralPath $ngrokLog) {
+                (Get-Content -LiteralPath $ngrokLog -Tail 5 -ErrorAction SilentlyContinue) -join " | "
+            } else { "" }
+            Write-Warning "ngrok exited early (code $($proc.ExitCode)). $tail"
+            return $null
+        }
+        $publicUrl = Get-ActiveNgrokHttpsUrl -TargetPort $TargetPort
+        if ($publicUrl) { break }
+        Start-Sleep -Milliseconds 500
+    }
+
+    if (-not $publicUrl) {
+        Write-Warning "ngrok started (PID $($proc.Id)) but its public HTTPS URL was not ready in time. Check $ngrokLog."
+    }
+
+    return [pscustomobject]@{
+        Process         = $proc
+        PublicUrl       = $publicUrl
+        StartedByScript = $true
+    }
+}
+
+function Add-DashboardOrigin([string]$Origin, [string]$EnvFilePath) {
+    if (-not $Origin) { return }
+    $normalized = $Origin.Trim().TrimEnd("/")
+    $rawOrigins = $env:DASHBOARD_ORIGINS
+    if (-not $rawOrigins -and (Test-Path -LiteralPath $EnvFilePath)) {
+        foreach ($line in Get-Content -LiteralPath $EnvFilePath) {
+            if ($line -match '^\s*DASHBOARD_ORIGINS\s*=\s*(.*?)\s*$') {
+                $rawOrigins = $matches[1].Trim()
+                break
+            }
+        }
+    }
+    $origins = New-Object System.Collections.Generic.List[string]
+    foreach ($item in ($rawOrigins -split ",")) {
+        $cleaned = $item.Trim().TrimEnd("/")
+        if ($cleaned -and -not ($origins -contains $cleaned)) {
+            $origins.Add($cleaned)
+        }
+    }
+    if (-not ($origins -contains $normalized)) {
+        $origins.Add($normalized)
+    }
+    $env:DASHBOARD_ORIGINS = ($origins -join ",")
 }
 
 if (-not (Test-Path -LiteralPath $python)) {
@@ -146,6 +255,14 @@ if ($LASTEXITCODE -ne 0) {
     Stop-WithMessage "Cloud database preparation failed. No backend process was started."
 }
 
+$ngrokState = $null
+if (-not $NoNgrok) {
+    $ngrokState = Start-NgrokTunnel -TargetPort $Port -Domain $NgrokDomain -RootDir $repoRoot
+    if ($ngrokState -and $ngrokState.PublicUrl) {
+        Add-DashboardOrigin -Origin $ngrokState.PublicUrl -EnvFilePath $envFile
+    }
+}
+
 $uvicornArgs = @(
     "-m", "uvicorn",
     "cloud.dashboard.backend.app.main:app",
@@ -159,7 +276,21 @@ if ($Reload) {
 }
 
 Write-Host "Unified Smart Campus Cloud backend is starting at http://$BindAddress`:$Port" -ForegroundColor Green
-Write-Host "Dashboard: http://localhost`:$Port/dashboard/" -ForegroundColor Green
+Write-Host "Dashboard:        http://localhost`:$Port/dashboard/" -ForegroundColor Green
+if ($ngrokState -and $ngrokState.PublicUrl) {
+    Write-Host "Public Ngrok URL: $($ngrokState.PublicUrl)/dashboard/" -ForegroundColor Green
+    Write-Host "Ngrok Inspector:  http://127.0.0.1:4040" -ForegroundColor DarkCyan
+}
 Write-Host "Press Ctrl+C to stop the cloud backend."
-& $python @uvicornArgs
-exit $LASTEXITCODE
+
+$exitCode = 0
+try {
+    & $python @uvicornArgs
+    $exitCode = $LASTEXITCODE
+} finally {
+    if ($ngrokState -and $ngrokState.StartedByScript -and $ngrokState.Process -and -not $ngrokState.Process.HasExited) {
+        Write-Host "Stopping ngrok tunnel..." -ForegroundColor Cyan
+        Stop-Process -Id $ngrokState.Process.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+exit $exitCode

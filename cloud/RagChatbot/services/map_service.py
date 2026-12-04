@@ -16,26 +16,80 @@ from sqlalchemy.orm import joinedload
 
 _PUNCTUATION_PATTERN = re.compile(r"^[\s\u3000?.!,;:\u3002\uff0c\uff01\uff1f\uff1a\uff1b\u3001\u201c\u201d\u2018\u2019]+|[\s\u3000?.!,;:\u3002\uff0c\uff01\uff1f\uff1a\uff1b\u3001\u201c\u201d\u2018\u2019]+$")
 
+_GREETING_LEADIN = re.compile(
+    r"^(?:(?:hi|hello|hey|excuse\s+me|sorry|um|uh|okay|ok)[,\s]+|(?:你好|您好|打扰一下|不好意思)[，,\s]*|(?:hai|helo|maaf)[,\s]+)",
+    re.IGNORECASE,
+)
+
 _CONVERSATIONAL_PREFIX = re.compile(
-    r"^(?:please\s+)?(?:can\s+you\s+(?:tell\s+me\s+)?|could\s+you\s+(?:tell\s+me\s+)?|would\s+you\s+(?:tell\s+me\s+)?|show\s+me\s+)?"
-    r"(?:where(?:\s+is|\s+are|\s+can\s+i\s+(?:find|get))?|take\s+me\s+to|navigate\s+to|directions?\s+(?:to|for)?|how\s+(?:do\s+i|can\s+i|to)\s+(?:get|go)\s+to|way\s+to|route\s+to|guide\s+me\s+to|lead\s+me\s+to)\s*"
-    r"|^(?:请问)?(?:请)?(?:带我|我想)?(?:怎么|如何|怎样|要怎么|怎么走)?(?:去|到|前往|找|走)\s*"
-    r"|^(?:请问)?(?:请)?(?:带我|带我去|领我到|导航到|带我到)\s*"
+    r"^(?:please\s+)?"
+    r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?(?:tell\s+me|show\s+me|give\s+me|help\s+me\s+(?:find|get\s+to|go\s+to|reach))?\s*"
+    r"|do\s+you\s+know\s+|tell\s+me\s+|show\s+me\s+|give\s+me\s+"
+    r"|i(?:'m|’m|\s+am)?\s+(?:looking\s+for|trying\s+to\s+(?:find|get\s+to|go\s+to|reach))\s*"
+    r"|i\s+(?:want|need|would\s+like)\s+(?:to\s+(?:go\s+to|get\s+to|find|visit|reach)|directions?\s+(?:to|for))\s*)?"
+    r"(?:where(?:'s|’s|\s+is|\s+are|\s+can\s+i\s+(?:find|get))?"
+    r"|which\s+(?:floor|level|building)\s+is"
+    r"|what\s+(?:floor|level|building)\s+is"
+    r"|take\s+me\s+to|bring\s+me\s+to|get\s+me\s+to|navigate(?:\s+me)?\s+to"
+    r"|directions?\s+(?:to|for)?|how\s+(?:do\s+i|can\s+i|to|should\s+i)\s+(?:get\s+to|go\s+to|reach|walk\s+to|find)"
+    r"|(?:the\s+)?way\s+to|(?:the\s+)?route\s+to|guide\s+me\s+to|lead\s+me\s+to|direct\s+me\s+to"
+    r"|point\s+me\s+(?:to|toward|towards)|location\s+of|find(?:\s+me)?|go\s+to|walk\s+to|head\s+to)\s*"
+    r"|^(?:请问|请)?(?:你知道|你能告诉我|告诉我|帮我找|我想找|我要去|我想去)?(?:带我|带我去|领我到|导航到|带我到)\s*"
+    r"|^(?:请问|请)?(?:你知道|你能告诉我|告诉我|帮我找|我想找|我要去|我想去)?(?:怎么|如何|怎样|要怎么|怎么走)?(?:去|到|前往|找|走)\s*"
+    r"|^(?:请问|请)?(?:你知道|你能告诉我|告诉我)\s*"
     r"|^(?:请问|请)\s*"
-    r"|^(?:tolong\s+)?(?:boleh\s+(?:anda\s+)?(?:beritahu|tunjukkan)\s+)?(?:macam\s+mana\s+nak\s+(?:pergi|ke)|bagaimana\s+(?:hendak|nak|cara)\s+(?:ke|pergi)|tunjukkan\s+(?:jalan|arah)\s+ke|bawa\s+saya\s+ke|di\s+mana|kat\s+mana|ke\s+mana)\s*",
+    r"|^(?:tolong\s+)?(?:boleh\s+(?:anda\s+)?(?:beritahu|tunjukkan)\s+)?(?:saya\s+(?:nak|hendak|ingin)\s+(?:pergi\s+)?ke|macam\s+mana\s+nak\s+(?:pergi(?:\s+ke)?|ke)|bagaimana\s+(?:hendak|nak|cara)\s+(?:ke|pergi(?:\s+ke)?)|tunjukkan\s+(?:jalan|arah)\s+ke|bawa\s+saya\s+ke|di\s+mana|kat\s+mana|ke\s+mana|cari)\s*",
     re.IGNORECASE,
 )
 
 _FROM_TO_PATTERN = re.compile(
-    r"(?:how\s+(?:do\s+i|can\s+i|to)\s+(?:get|go)\s+|directions?\s+|way\s+|route\s+)?(?:from|dari|从)\s+(?P<origin>.+?)\s+(?:to|ke|到|前往)\s+(?P<destination>.+)",
+    r"(?:how\s+(?:do\s+i|can\s+i|to|should\s+i)\s+(?:get|go|walk)\s+|directions?\s+|way\s+|route\s+)?(?:from|dari|从)\s+(?P<origin>.+?)\s+(?:to|ke|到|前往)\s+(?P<destination>.+)",
     re.IGNORECASE,
 )
+
+_TO_FROM_PATTERN = re.compile(
+    r"(?:how\s+(?:do\s+i|can\s+i|to|should\s+i)\s+(?:get\s+to|go\s+to|reach|walk\s+to)|directions?\s+to|way\s+to|route\s+to|navigate(?:\s+me)?\s+to|take\s+me\s+to|guide\s+me\s+to|go\s+to|walk\s+to|reach)\s+(?P<destination>.+?)\s+(?:from|dari)\s+(?P<origin>.+)",
+    re.IGNORECASE,
+)
+
 _LEADING_FILLERS = re.compile(r"^(?:(?:is|are|located|at|the|a|an|please|di|ke|pada)\s+|(?:请问|请)\s*)", re.IGNORECASE)
 _TRAILING_FILLERS = re.compile(
-    r"(?:[\s,，]+(?:please|for\s+me|tolong|ya)"
-    r"|(?:\s*|(?<=[\w\u4e00-\u9fff]))(?:在哪里|在哪儿|在哪|怎么走|在何处|的位置|在哪里呢|在哪呢|怎么去|怎样去|如何去)"
+    r"(?:[\s,，]+(?:is\s+located|located|is|are|at|here|there|right\s+now|now|please|for\s+me|tolong|ya|on\s+campus|in\s+campus)"
+    r"|(?:\s*|(?<=[\w\u4e00-\u9fff]))(?:在哪里(?:吗|呢|呀)?|在哪儿(?:吗|呢|呀)?|在哪(?:吗|呢|呀)?|怎么走(?:呢|呀)?|在何处|的位置|怎么去(?:呢|呀)?|怎样去|如何去|在几楼|吗|呢)"
     r")\s*$",
     re.IGNORECASE,
+)
+
+_DIRECTIONS_INTENT_PATTERN = re.compile(
+    r"\b(?:"
+    r"directions?\s+(?:to|for|from)"
+    r"|how\s+(?:do\s+i|can\s+i|to|should\s+i)\s+(?:get|go|walk|head|reach|navigate)"
+    r"|navigate(?:\s+me)?\s+to"
+    r"|take\s+me\s+to|bring\s+me\s+to|get\s+me\s+to|guide\s+me\s+to|lead\s+me\s+to|direct\s+me\s+to"
+    r"|show\s+me\s+(?:the\s+)?(?:way|route|directions?)"
+    r"|give\s+me\s+(?:the\s+)?(?:way|route|directions?)"
+    r"|(?:the\s+)?(?:way|route)\s+to"
+    r"|go\s+to|walk\s+to|head\s+to"
+    r"|from\s+.+?\s+to\s+"
+    r")\b"
+    r"|(?:怎么走|怎么去|如何去|怎样去|带我去|带我到|导航到|领我到|路线)"
+    r"|\b(?:macam\s+mana\s+nak\s+(?:pergi|ke)|bagaimana\s+(?:hendak|nak|cara)\s+(?:ke|pergi)|tunjukkan\s+(?:jalan|arah)|bawa\s+saya\s+ke|arah\s+ke)\b",
+    re.IGNORECASE,
+)
+
+_SELF_LOCATION_PATTERN = re.compile(
+    r"^(?:(?:can\s+you\s+tell\s+me|could\s+you\s+tell\s+me|tell\s+me)\s+)?"
+    r"(?:where\s+am\s+i(?:\s+(?:right\s+now|now|currently|standing|located))?"
+    r"|what(?:'s|’s|\s+is)\s+my\s+(?:current\s+)?location"
+    r"|which\s+(?:floor|level|building|room)\s+am\s+i\s+(?:in|on|at)(?:\s+(?:right\s+now|now))?"
+    r"|我现在在哪里|我在哪里|我在哪儿|我在哪"
+    r"|saya\s+di\s+mana|di\s+mana\s+saya(?:\s+sekarang)?)\s*[?!.。？]*$",
+    re.IGNORECASE,
+)
+
+_NATURAL_NEED_ALIASES = (
+    (re.compile(r"\b(?:i(?:'m|’m|\s+am)\s+hungry|feeling\s+hungry|need\s+food|want\s+to\s+eat|somewhere\s+to\s+eat|place\s+to\s+eat|get\s+something\s+to\s+eat|grab\s+(?:a\s+)?(?:bite|coffee|lunch|breakfast|dinner))\b", re.IGNORECASE), "food"),
+    (re.compile(r"\b(?:i\s+need\s+(?:a\s+|the\s+)?(?:toilet|washroom|restroom|bathroom)|need\s+to\s+use\s+the\s+(?:toilet|washroom|restroom|bathroom)|gotta\s+go\s+to\s+the\s+(?:toilet|washroom|restroom|bathroom))\b", re.IGNORECASE), "washroom"),
 )
 _WASHROOM_WORDS = {"bathroom", "restroom", "toilet", "washroom", "washrooms", "tandas", "washroom", "toilet"}
 _WASHROOM_TYPES = {"WASHROOM", "RESTROOM"}
@@ -233,14 +287,65 @@ def _compact(value: str) -> str:
 def _destination_text(query: str) -> str:
     value = re.sub(r"[\s\u3000]+", " ", str(query or "").strip())
     value = _PUNCTUATION_PATTERN.sub("", value).strip()
+    for pattern, alias in _NATURAL_NEED_ALIASES:
+        if pattern.search(value):
+            return alias
     previous = None
     while value and value != previous:
         previous = value
+        value = _GREETING_LEADIN.sub("", value, count=1).strip()
         value = _CONVERSATIONAL_PREFIX.sub("", value, count=1).strip()
         value = _LEADING_FILLERS.sub("", value, count=1).strip()
         value = _TRAILING_FILLERS.sub("", value).strip()
         value = _PUNCTUATION_PATTERN.sub("", value).strip()
     return _PUNCTUATION_PATTERN.sub("", value).strip()
+
+
+def classify_navigation_mode(query: str) -> str:
+    """Distinguish explicit turn-by-turn direction requests from simple location inquiries.
+
+    Returns ``"directions"`` when the user explicitly asks how to get/go/walk/navigate
+    to a place (or specifies a from->to route), and ``"locate"`` when asking where a
+    place is located (so the assistant states the location first and offers directions).
+    """
+    cleaned = str(query or "").strip()
+    if not cleaned:
+        return "locate"
+    if _FROM_TO_PATTERN.search(cleaned) or _TO_FROM_PATTERN.search(cleaned):
+        return "directions"
+    if _DIRECTIONS_INTENT_PATTERN.search(cleaned):
+        return "directions"
+    return "locate"
+
+
+def _label_variants(label: str) -> tuple[str, ...]:
+    """Return full label plus slash/pipe/parenthetical alias segments for compound labels.
+
+    Example:
+        'Innovation Hub / Delta Lab' -> ('Innovation Hub / Delta Lab', 'Innovation Hub', 'Delta Lab')
+        'Computer Science Lab 4 (CS Lab 4)' -> ('Computer Science Lab 4 (CS Lab 4)', 'Computer Science Lab 4', 'CS Lab 4')
+    """
+    raw = str(label or "").strip()
+    if not raw:
+        return ()
+    variants: list[str] = [raw]
+    # Extract parenthetical aliases and text outside parentheses
+    paren_items = re.findall(r"\(([^()]{2,})\)", raw)
+    without_parens = re.sub(r"\s*\([^()]*\)\s*", " ", raw).strip()
+    if without_parens and without_parens not in variants:
+        variants.append(without_parens)
+    for item in paren_items:
+        item_clean = item.strip()
+        if item_clean and item_clean not in variants:
+            variants.append(item_clean)
+    # Split on slash / pipe / spaced dash separators
+    for base in list(variants):
+        if any(sep in base for sep in ("/", "|", " - ", " – ", " — ")):
+            for part in re.split(r"\s*(?:/|\||[-–—](?=\s))\s*", base):
+                part_clean = part.strip(" -–—/")
+                if len(part_clean) >= 2 and part_clean not in variants:
+                    variants.append(part_clean)
+    return tuple(variants)
 
 
 def _node_type(node) -> str:
@@ -296,22 +401,68 @@ def _is_category_only_query(query_words: set[str]) -> bool:
     return bool(query_words & category_words) and query_words <= (category_words | _GENDER_WORDS | {"nearby", "nearest", "closest"})
 
 
+def _score_single_variant(query_normalised: str, query_compact: str, query_words: set[str], variant: str, *, is_full: bool) -> float:
+    variant_normalised = _normalise_label(variant)
+    if not variant_normalised:
+        return 0.0
+    variant_compact = variant_normalised.replace(" ", "")
+    if query_normalised == variant_normalised or query_compact == variant_compact:
+        return 1.0 if is_full else 0.98
+    variant_words = set(variant_normalised.split())
+    if query_words and query_words <= variant_words:
+        coverage = len(query_words) / max(1, len(variant_words))
+        return 0.92 + 0.05 * coverage
+    if len(query_compact) >= 4 and len(variant_compact) >= 4 and (query_compact in variant_compact or variant_compact in query_compact):
+        extra_characters = abs(len(variant_compact) - len(query_compact))
+        return max(0.80, 0.94 - min(extra_characters, 14) * 0.01)
+    # Fuzzy ratio (capped below 0.80 so typos/ASR misrecognitions trigger confirmation
+    # rather than silently routing to an unintended room).
+    char_ratio = SequenceMatcher(None, query_compact, variant_compact).ratio()
+    word_ratio = 0.0
+    q_list = query_normalised.split()
+    v_list = variant_normalised.split()
+    if len(q_list) >= 2 and len(q_list) == len(v_list):
+        word_ratio = sum(SequenceMatcher(None, a, b).ratio() for a, b in zip(q_list, v_list)) / len(q_list)
+    return min(0.79, max(char_ratio, word_ratio))
+
+
 def _score_destination(query: str, label: str) -> float:
     query_normalised = _normalise_label(query)
-    label_normalised = _normalise_label(label)
-    if not query_normalised or not label_normalised:
+    if not query_normalised or not str(label or "").strip():
         return 0.0
-    if query_normalised == label_normalised or _compact(query) == _compact(label):
-        return 1.0
+    query_compact = query_normalised.replace(" ", "")
     query_words = set(query_normalised.split())
-    label_words = set(label_normalised.split())
-    if query_words and query_words <= label_words:
-        return 0.94
-    left, right = _compact(query), _compact(label)
-    if left in right or right in left:
-        extra_characters = max(0, len(right) - len(left)) if left in right else max(0, len(left) - len(right))
-        return max(0.80, 0.94 - min(extra_characters, 14) * 0.01)
-    return SequenceMatcher(None, left, right).ratio()
+    best = 0.0
+    for idx, variant in enumerate(_label_variants(label)):
+        score = _score_single_variant(query_normalised, query_compact, query_words, variant, is_full=(idx == 0))
+        if score > best:
+            best = score
+    return best
+
+
+def _in_sentence_destination_matches(nodes, raw_query: str, roles=()):
+    """Scan a natural-language sentence for any accessible campus place label or alias segment."""
+    candidates = _candidate_nodes(nodes, roles)
+    if not candidates or not raw_query:
+        return []
+    norm_query = _normalise_label(raw_query)
+    if not norm_query:
+        return []
+    matched: list[tuple[int, Any]] = []
+    for node in candidates:
+        best_len = 0
+        for variant in _label_variants(getattr(node, "label", "")):
+            v_norm = _normalise_label(variant)
+            if len(v_norm) < 3:
+                continue
+            if re.search(rf"(?<!\w){re.escape(v_norm)}(?!\w)", norm_query):
+                best_len = max(best_len, len(v_norm))
+        if best_len > 0:
+            matched.append((best_len, node))
+    if not matched:
+        return []
+    max_len = max(length for length, _ in matched)
+    return [node for length, node in matched if length == max_len]
 
 
 def _destination_matches(nodes, label: str, roles=()):
@@ -325,9 +476,10 @@ def _destination_matches(nodes, label: str, roles=()):
             return category_matches
 
     scored = [(node, _score_destination(label, getattr(node, "label", ""))) for node in candidates]
-    exact = [node for node, score in scored if score >= 0.999]
+    exact = [node for node, score in scored if score >= 0.98]
     if exact:
-        return exact
+        best_exact = max(score for _, score in scored if score >= 0.98)
+        return [node for node, score in scored if score >= best_exact - 0.005]
     strong = [(node, score) for node, score in scored if score >= 0.80]
     if strong:
         non_entrances = [item for item in strong if _node_type(item[0]) != "ENTRANCE"]
@@ -336,6 +488,10 @@ def _destination_matches(nodes, label: str, roles=()):
         best = max(score for _, score in strong)
         return [node for node, score in strong if score >= max(0.80, best - 0.08)]
 
+    in_sentence = _in_sentence_destination_matches(nodes, label, roles)
+    if in_sentence:
+        return in_sentence
+
     category_matches = _category_matches(candidates, label, query_words)
     if category_matches is not None:
         return category_matches
@@ -343,15 +499,18 @@ def _destination_matches(nodes, label: str, roles=()):
 
 
 def _similar_destination_matches(nodes, label: str, roles=()):
+    compact = _compact(label)
+    if len(compact) < 4:
+        return []
     candidates = [
         (node, _score_destination(label, getattr(node, "label", "")))
         for node in _candidate_nodes(nodes, roles)
     ]
-    strong = [(node, score) for node, score in candidates if score >= 0.78]
+    strong = [(node, score) for node, score in candidates if score >= 0.72]
     if not strong:
         return []
     best = max(score for _, score in strong)
-    return [node for node, score in strong if score >= max(0.72, best - 0.08)]
+    return [node for node, score in strong if score >= max(0.72, best - 0.06)]
 
 
 def _semantic_destination_matches(snapshot: MapSnapshot, query: str, roles=(), threshold: float = 0.65):
@@ -402,16 +561,24 @@ def is_navigation_query(query: str, *, db=None) -> bool:
     cleaned = _PUNCTUATION_PATTERN.sub("", str(query or "")).strip()
     if not cleaned:
         return False
-    if _CONVERSATIONAL_PREFIX.search(cleaned) or _TRAILING_FILLERS.search(cleaned):
+    if _SELF_LOCATION_PATTERN.match(cleaned):
         return True
-    if re.search(r"\b(?:where\s+(?:is|are|can\s+i\s+(?:find|get))|can\s+you\s+tell\s+me\s+where|take\s+me\s+to|navigate\s+to|directions?\s+to|how\s+(?:do\s+i|can\s+i)\s+get\s+to|location\s+of|find\s+the|nearby|nearest)\b", cleaned, re.IGNORECASE):
+    for pattern, _ in _NATURAL_NEED_ALIASES:
+        if pattern.search(cleaned):
+            return True
+    stripped_greeting = _GREETING_LEADIN.sub("", cleaned, count=1).strip()
+    if _CONVERSATIONAL_PREFIX.search(stripped_greeting) or _TRAILING_FILLERS.search(cleaned):
+        return True
+    if _FROM_TO_PATTERN.search(cleaned) or _TO_FROM_PATTERN.search(cleaned):
+        return True
+    if re.search(r"\b(?:where(?:'s|’s|\s+is|\s+are|\s+can\s+i\s+(?:find|get))|can\s+you\s+tell\s+me\s+where|tell\s+me\s+where|take\s+me\s+to|navigate\s+to|directions?\s+to|how\s+(?:do\s+i|can\s+i|to)\s+(?:get\s+to|go\s+to|reach)|location\s+of|find\s+the|nearby|nearest)\b", cleaned, re.IGNORECASE):
         return True
     if db is None:
         return False
     try:
         snapshot = get_map_snapshot(db)
         dest = _destination_text(cleaned)
-        return bool(_destination_matches(snapshot.nodes, dest))
+        return bool(_destination_matches(snapshot.nodes, dest) or _in_sentence_destination_matches(snapshot.nodes, cleaned))
     except Exception:
         return False
 
@@ -420,12 +587,65 @@ def _is_nearest_query(value: str) -> bool:
     return bool(re.search(r"\b(?:nearest|closest|nearby)\b", value, re.IGNORECASE))
 
 
+def _format_node_location_phrase(node) -> str:
+    """Return a clean prepositional location phrase like 'on Level 2 in ASB'."""
+    parts = []
+    floor_val = getattr(node, "floor", None)
+    if floor_val is not None:
+        parts.append(f"on Level {floor_val}")
+    bldg_val = getattr(node, "building", None)
+    if bldg_val:
+        parts.append(f"in {bldg_val}")
+    return " ".join(parts)
+
+
+def _resolve_origin_node_id(snapshot: MapSnapshot, origin_text: str | None, roles, context, db) -> int:
+    start_node_id = None
+    if origin_text:
+        origin_matches = _destination_matches(snapshot.nodes, origin_text, roles)
+        if not origin_matches:
+            origin_matches = _semantic_destination_matches(snapshot, origin_text, roles)
+        if origin_matches:
+            start_node_id = origin_matches[0].node_id
+        else:
+            # Allow origin to be a building name (e.g. "from ASB") by selecting an entrance or lowest-floor node in that building.
+            norm_origin = _normalise_label(origin_text)
+            bldg_nodes = [
+                n for n in snapshot.nodes
+                if getattr(n, "building", None) and _normalise_label(n.building) == norm_origin and _node_allowed(n, roles)
+            ]
+            if bldg_nodes:
+                entrances = [n for n in bldg_nodes if _node_type(n) == "ENTRANCE"]
+                pool = entrances or bldg_nodes
+                pool.sort(key=lambda n: (getattr(n, "floor", 99) if getattr(n, "floor", None) is not None else 99, n.node_id))
+                start_node_id = pool[0].node_id
+
+    if start_node_id is None:
+        if getattr(context, "device_node_id", None) is not None:
+            start_node_id = context.device_node_id
+        elif getattr(context, "user_id", None) is not None and db is not None:
+            try:
+                from app.models.models import User
+                user = db.query(User).filter(User.user_id == context.user_id, User.is_active.is_(True)).first()
+                if user and getattr(user, "last_known_location", None):
+                    start_node_id = user.last_known_location
+            except Exception:
+                pass
+
+    # Default fallback: if no start location known, start from Node 1 (Reception / Main Entrance)
+    if start_node_id is None:
+        start_node_id = 1
+    return start_node_id
+
+
 def _candidate_data(node) -> dict:
     return {
         "node_id": node.node_id,
         "label": node.label,
         "floorplan_id": node.floorplan_id,
         "node_type": node.node_type,
+        "floor": getattr(node, "floor", None),
+        "building": getattr(node, "building", None),
     }
 
 
@@ -523,56 +743,74 @@ def _call_route_microservice(*, destination_node_id: int, start_node_id: int | N
             db.close()
 
 
-def calculate_navigation(query: str, *, db, context):
-    """Resolve and calculate one trusted, RBAC-filtered campus route via Mapping Microservice."""
+def calculate_navigation(query: str, *, db, context, navigation_mode: str | None = None):
+    """Resolve a campus location and optionally calculate a trusted, RBAC-filtered route.
+
+    When ``navigation_mode`` is ``"locate"`` (or inferred from location-inquiry phrasings
+    such as *"Where is Delta Lab?"*), returns the building/floor location and asks whether
+    the user wants turn-by-turn directions instead of immediately dumping full route steps.
+    When ``navigation_mode`` is ``"directions"`` (e.g. *"How do I get to Delta Lab?"* or
+    after confirming a directions offer), computes full turn-by-turn directions, map
+    visualisations, and companion mobile QR session.
+    """
+    snapshot = get_map_snapshot(db)
+    roles = getattr(context, "roles", ()) or ("VISITOR",)
+
+    # 0. Self-location inquiry ("Where am I right now?")
+    if _SELF_LOCATION_PATTERN.match(str(query or "").strip()):
+        current_id = _resolve_origin_node_id(snapshot, None, roles, context, db)
+        current_node = next((n for n in snapshot.nodes if n.node_id == current_id), None)
+        if current_node:
+            loc_phrase = _format_node_location_phrase(current_node)
+            loc_suffix = f", located {loc_phrase}" if loc_phrase else ""
+            return {
+                "intent": "NAVIGATIONAL_LOCATION",
+                "navigation_mode": "self_location",
+                "navigation_target": _candidate_data(current_node),
+                "answer": f"You are currently at {current_node.label}{loc_suffix}.",
+            }
+        return {
+            "intent": "NAVIGATIONAL_LOCATION",
+            "navigation_mode": "self_location",
+            "navigation_target": {},
+            "answer": "You are currently at the campus kiosk near the main entrance.",
+        }
+
+    effective_mode = navigation_mode if navigation_mode in {"locate", "directions"} else classify_navigation_mode(query)
+
     from_to_match = _FROM_TO_PATTERN.search(query)
+    to_from_match = _TO_FROM_PATTERN.search(query) if not from_to_match else None
     origin_text = None
     if from_to_match:
         origin_text = _destination_text(from_to_match.group("origin"))
         label = _destination_text(from_to_match.group("destination"))
+    elif to_from_match:
+        origin_text = _destination_text(to_from_match.group("origin"))
+        label = _destination_text(to_from_match.group("destination"))
     else:
         label = _destination_text(query)
 
-    snapshot = get_map_snapshot(db)
-    roles = getattr(context, "roles", ()) or ("VISITOR",)
     matches = _destination_matches(snapshot.nodes, label, roles)
+    if not matches and label != query:
+        matches = _in_sentence_destination_matches(snapshot.nodes, query, roles)
     if not matches:
         matches = _semantic_destination_matches(snapshot, query, roles)
-    
-    # Resolve start node id from explicit verbal origin, device, or user
-    start_node_id = None
-    if origin_text:
-        origin_matches = _destination_matches(snapshot.nodes, origin_text, roles)
-        if not origin_matches:
-            origin_matches = _semantic_destination_matches(snapshot, origin_text, roles)
-        if origin_matches:
-            start_node_id = origin_matches[0].node_id
 
-    if start_node_id is None:
-        if getattr(context, "device_node_id", None) is not None:
-            start_node_id = context.device_node_id
-        elif getattr(context, "user_id", None) is not None:
-            from app.models.models import User
-            user = db.query(User).filter(User.user_id == context.user_id, User.is_active.is_(True)).first()
-            if user and getattr(user, "last_known_location", None):
-                start_node_id = user.last_known_location
-
-    # Default fallback: if no start location known, start from Node 1 (Reception / Main Entrance)
-    if start_node_id is None:
-        start_node_id = 1
+    start_node_id = _resolve_origin_node_id(snapshot, origin_text, roles, context, db)
 
     category_words = set(_normalise_label(label).split())
     is_facility = bool(category_words & (_LIFT_WORDS | _STAIR_WORDS))
+    is_nearest = _is_nearest_query(query) or _is_nearest_query(label)
 
     route = None
-    if start_node_id is not None and len(matches) > 1 and (_is_nearest_query(label) or is_facility):
+    if start_node_id is not None and len(matches) > 1 and (is_nearest or is_facility):
         start_node = next((n for n in snapshot.nodes if n.node_id == start_node_id), None)
         if start_node:
             same_floor_matches = [n for n in matches if n.floorplan_id == start_node.floorplan_id]
             if same_floor_matches:
                 matches = same_floor_matches
 
-    if len(matches) > 1 and (_is_nearest_query(label) or (is_facility and start_node_id is not None)):
+    if len(matches) > 1 and (is_nearest or (is_facility and start_node_id is not None)):
         route_candidates = []
         start_required = False
         for node in matches:
@@ -595,10 +833,10 @@ def calculate_navigation(query: str, *, db, context):
             route, selected = min(route_candidates, key=lambda item: item[0].get("route_summary", {}).get("total_distance_m", float("inf")))
             matches = [selected]
         elif start_required:
-            category_words = set(_normalise_label(label).split())
             category = "lift" if category_words & _LIFT_WORDS else "stairwell" if category_words & _STAIR_WORDS else "facility"
             return {
                 "intent": "NAVIGATIONAL",
+                "navigation_mode": effective_mode,
                 "navigation_target": {"candidates": [_candidate_data(node) for node in matches]},
                 "answer": f"I found several {category} locations, but I need your current campus location to determine which is nearest.",
             }
@@ -609,7 +847,7 @@ def calculate_navigation(query: str, *, db, context):
             if suggestions:
                 suggestion_data = [_candidate_data(node) for node in suggestions]
                 if len(suggestion_data) == 1:
-                    candidate_label = suggestion_data[0]['label']
+                    candidate_label = suggestion_data[0]["label"]
                     answer = f"Did you mean {candidate_label}? Is that the place you want to go?"
                     options = [candidate_label, "Cancel"]
                 else:
@@ -618,6 +856,7 @@ def calculate_navigation(query: str, *, db, context):
                     options = [item["label"] for item in suggestion_data]
                 return {
                     "intent": "NAVIGATIONAL",
+                    "navigation_mode": effective_mode,
                     "confirmation_required": True,
                     "navigation_target": {"confirmation_required": True, "candidates": suggestion_data},
                     "answer": answer,
@@ -646,46 +885,79 @@ def calculate_navigation(query: str, *, db, context):
             )
             return {
                 "intent": "NAVIGATIONAL",
+                "navigation_mode": effective_mode,
                 "navigation_target": {"candidates": [_candidate_data(node) for node in matches]},
                 "answer": answer,
                 "options": options,
             }
         return {
             "intent": "NAVIGATIONAL",
+            "navigation_mode": effective_mode,
+            "not_found": True,
             "navigation_target": {"candidates": []},
             "answer": f"I couldn't find a mapped campus destination matching '{label}'. Please check the name or ask for a nearby facility such as a lift, stairwell, washroom, or cafeteria.",
         }
 
+    matched = matches[0]
+    loc_phrase = _format_node_location_phrase(matched)
+
+    # Location inquiry mode: state where the place is located and offer directions
+    # rather than immediately dumping turn-by-turn steps and opening the map UI.
+    if effective_mode == "locate":
+        dist_note = ""
+        summary_meta = None
+        if route is not None:
+            summary_meta = route.get("route_summary") or {}
+            dist_m = summary_meta.get("total_distance_m")
+            if dist_m is not None:
+                dist_note = f" (about {dist_m} m away)"
+        if loc_phrase:
+            if is_nearest:
+                location_sentence = f"The nearest {matched.label} is located {loc_phrase}{dist_note}."
+            else:
+                location_sentence = f"{matched.label} is located {loc_phrase}{dist_note}."
+        else:
+            location_sentence = f"{matched.label} is on the campus map{dist_note}."
+        answer = f"{location_sentence} Would you like directions to {matched.label}?"
+        res = {
+            "intent": "NAVIGATIONAL_LOCATION",
+            "navigation_mode": "locate",
+            "navigation_target": _candidate_data(matched),
+            "navigation_offer": _candidate_data(matched),
+            "options": ["Yes, show directions", "No, thanks"],
+            "answer": answer,
+        }
+        if summary_meta:
+            res["route_summary"] = summary_meta
+        return res
+
+    # Directions mode: compute full route, turn-by-turn steps, map visualisations & QR session.
     try:
         if route is None:
             _db_tok = _ACTIVE_NAV_DB.set(db)
             try:
                 route = _call_route_microservice(
-                    destination_node_id=matches[0].node_id,
+                    destination_node_id=matched.node_id,
                     start_node_id=start_node_id,
                     roles=list(roles),
                 )
             finally:
                 _ACTIVE_NAV_DB.reset(_db_tok)
     except StartLocationRequired:
-        floor_desc = f"on level {matches[0].floor}" if matches[0].floor is not None else ""
-        bldg_desc = f"in {matches[0].building}" if matches[0].building else ""
-        loc_str = f"{floor_desc} {bldg_desc}".strip()
-        loc_text = f", located {loc_str}" if loc_str else ""
+        loc_text = f", located {loc_phrase}" if loc_phrase else ""
         return {
             "intent": "NAVIGATIONAL",
-            "navigation_target": {"node_id": matches[0].node_id, "label": matches[0].label, "floor": matches[0].floor, "building": matches[0].building},
-            "answer": f"I found {matches[0].label}{loc_text}. Please tell me where you are currently standing or check the campus map to see step-by-step directions.",
+            "navigation_mode": "directions",
+            "navigation_target": _candidate_data(matched),
+            "answer": f"I found {matched.label}{loc_text}. Please tell me where you are currently standing or check the campus map to see step-by-step directions.",
         }
-    except (NoRouteError, NavigationError) as exc:
-        floor_desc = f"on level {matches[0].floor}" if matches[0].floor is not None else ""
-        bldg_desc = f"in {matches[0].building}" if matches[0].building else ""
-        loc_str = f"{floor_desc} {bldg_desc}".strip()
-        loc_text = f", located {loc_str}" if loc_str else ""
+    except (NoRouteError, NavigationError):
+        loc_text = f" located {loc_phrase}" if loc_phrase else " on the campus map"
         return {
             "intent": "NAVIGATIONAL",
-            "navigation_target": {"node_id": matches[0].node_id, "label": matches[0].label, "floor": matches[0].floor, "building": matches[0].building},
-            "answer": f"{matches[0].label} is{loc_text}. You can view the destination on the campus map.",
+            "navigation_mode": "directions",
+            "navigation_target": _candidate_data(matched),
+            "answer": f"{matched.label} is{loc_text}. You can view the destination on the campus map.",
         }
 
     summary = route.get("route_summary", {})
@@ -699,7 +971,8 @@ def calculate_navigation(query: str, *, db, context):
     speakable = " ".join(formatted_steps)
     return {
         "intent": "NAVIGATIONAL",
-        "navigation_target": {"node_id": matches[0].node_id, "label": matches[0].label},
+        "navigation_mode": "directions",
+        "navigation_target": _candidate_data(matched),
         "navigation": route,
         "route_summary": summary,
         "instructions": route.get("instructions", []),
