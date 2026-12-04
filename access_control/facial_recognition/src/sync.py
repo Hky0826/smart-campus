@@ -78,6 +78,35 @@ class SQLiteEdgeDB:
                         raise
                     finally:
                         conn.close()
+
+                conn_clips = self._get_connection(wal_mode=True)
+                try:
+                    conn_clips.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS device_surveillance_clips (
+                            clip_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            sync_key TEXT UNIQUE NOT NULL,
+                            start_time TEXT NOT NULL,
+                            end_time TEXT NOT NULL,
+                            duration_seconds REAL NOT NULL DEFAULT 0,
+                            file_path TEXT NOT NULL,
+                            thumbnail_path TEXT,
+                            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                            fps REAL NOT NULL DEFAULT 10.0,
+                            resolution TEXT,
+                            person_count INTEGER NOT NULL DEFAULT 0,
+                            recognized_count INTEGER NOT NULL DEFAULT 0,
+                            has_unknown INTEGER NOT NULL DEFAULT 0,
+                            trigger_type TEXT NOT NULL DEFAULT 'CONTINUOUS',
+                            appearances_json TEXT NOT NULL DEFAULT '[]',
+                            sync_status INTEGER NOT NULL DEFAULT 0,
+                            synced_at TEXT
+                        )
+                        """
+                    )
+                    conn_clips.commit()
+                finally:
+                    conn_clips.close()
                 logger.info("SQLite sync schema initialized at %s", self.db_path)
             except Exception:
                 logger.exception("Error initializing SQLite sync schema")
@@ -98,6 +127,73 @@ class SQLiteEdgeDB:
             except sqlite3.IntegrityError:
                 conn.rollback()
                 return False
+            finally:
+                conn.close()
+
+    def enqueue_clip(self, clip: Any) -> None:
+        with self.lock:
+            conn = self._get_connection()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO device_surveillance_clips (
+                        sync_key, start_time, end_time, duration_seconds,
+                        file_path, thumbnail_path, file_size_bytes, fps,
+                        resolution, person_count, recognized_count, has_unknown,
+                        trigger_type, appearances_json, sync_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        clip.sync_key,
+                        clip.start_time,
+                        clip.end_time,
+                        float(clip.duration_seconds),
+                        clip.file_path,
+                        clip.thumbnail_path,
+                        int(clip.file_size_bytes),
+                        float(clip.fps),
+                        clip.resolution,
+                        int(clip.person_count),
+                        int(clip.recognized_count),
+                        1 if clip.has_unknown else 0,
+                        clip.trigger_type,
+                        json.dumps(clip.appearances or []),
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                logger.exception("Failed to enqueue access-control clip")
+            finally:
+                conn.close()
+
+    def get_pending_clips(self, limit: int = 2) -> List[Dict[str, Any]]:
+        with self.lock:
+            conn = self._get_connection()
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM device_surveillance_clips
+                    WHERE sync_status = 0
+                    ORDER BY clip_id ASC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def mark_clip_synced(self, sync_key: str) -> None:
+        with self.lock:
+            conn = self._get_connection()
+            try:
+                conn.execute(
+                    "UPDATE device_surveillance_clips SET sync_status = 1, synced_at = ? WHERE sync_key = ?",
+                    (datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat(), sync_key),
+                )
+                conn.commit()
             finally:
                 conn.close()
 
@@ -1379,6 +1475,68 @@ class UpstreamSyncClient:
     def replay_pending_logs(self) -> None:
         self.replay_pending_authentication_logs()
         self.replay_pending_surveillance_logs()
+        self.replay_pending_clips()
+
+    def replay_pending_clips(self) -> None:
+        if not hasattr(self.db, "get_pending_clips"):
+            return
+        pending_clips = self.db.get_pending_clips(limit=2)
+        if not pending_clips:
+            return
+        url = f"{self.cloud_url}/api/sync/upstream/surveillance-clips"
+        for clip in pending_clips:
+            mp4_path = Path(clip["file_path"]).expanduser()
+            if not mp4_path.exists() or not mp4_path.is_file():
+                self.db.mark_clip_synced(clip["sync_key"])
+                continue
+            try:
+                video_b64 = base64.b64encode(mp4_path.read_bytes()).decode("ascii")
+            except OSError:
+                continue
+            thumb_b64, _ = self._read_image_payload(clip.get("thumbnail_path"))
+            try:
+                appearances = json.loads(clip.get("appearances_json") or "[]")
+            except Exception:
+                appearances = []
+            payload = {
+                "sync_key": clip["sync_key"],
+                "device_id": self.device_id,
+                "start_time": clip["start_time"],
+                "end_time": clip["end_time"],
+                "duration_seconds": float(clip.get("duration_seconds") or 0.0),
+                "fps": float(clip.get("fps") or 10.0),
+                "resolution": clip.get("resolution") or "",
+                "person_count": int(clip.get("person_count") or 0),
+                "recognized_count": int(clip.get("recognized_count") or 0),
+                "has_unknown": bool(clip.get("has_unknown")),
+                "trigger_type": clip.get("trigger_type") or "CONTINUOUS",
+                "appearances": appearances,
+                "video_b64": video_b64,
+                "video_filename": mp4_path.name,
+                "thumbnail_b64": thumb_b64,
+            }
+            try:
+                resp = signed_request(
+                    method="POST",
+                    url=url,
+                    device_id=self.device_id,
+                    device_secret=self.device_secret,
+                    payload=payload,
+                    timeout=90.0,
+                )
+                if resp.status_code == 200:
+                    self.db.mark_clip_synced(clip["sync_key"])
+                    try:
+                        mp4_path.unlink(missing_ok=True)
+                        if clip.get("thumbnail_path"):
+                            Path(clip["thumbnail_path"]).expanduser().unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    logger.info("Uploaded access-control clip %s to cloud", clip["sync_key"])
+                else:
+                    logger.error("Cloud returned clip upload HTTP %s", resp.status_code)
+            except Exception:
+                logger.exception("Failed uploading access-control clip %s", clip["sync_key"])
 
     def replay_pending_authentication_logs(self) -> None:
         pending_logs = self.db.get_unsynced_logs()
@@ -1526,7 +1684,25 @@ class EdgeWebSocketClient:
         self._on_rotate_secret = on_rotate_secret
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._ws_lock = threading.Lock()
+        self._active_ws: Any = None
+        self._on_surveillance_action = None
         self.connected = False
+        self.streaming_active = False
+        self.stream_fps: float = 5.0
+        self.stream_width: int = 640
+
+    def send_live_frame(self, payload: Dict[str, Any]) -> bool:
+        """Push a live JPEG frame + on-screen detections packet over the active WebSocket."""
+        with self._ws_lock:
+            ws = self._active_ws
+            if ws is None or not self.connected:
+                return False
+            try:
+                ws.send(json.dumps(payload))
+                return True
+            except Exception:
+                return False
 
     def start(self) -> None:
         if not self.device_secret or not self.cloud_url or not self.device_id:
@@ -1645,6 +1821,17 @@ class EdgeWebSocketClient:
                         logger.warning("Remote reboot ignored (set EDGE_ALLOW_REMOTE_REBOOT=true to enable)")
             except Exception:
                 logger.exception("WebSocket device_command handler failed")
+        elif msg_type == "start_stream":
+            self.streaming_active = True
+            self.stream_fps = max(1.0, min(15.0, float(msg.get("fps") or 5.0)))
+            self.stream_width = max(320, min(1280, int(msg.get("width") or 640)))
+        elif msg_type == "stop_stream":
+            self.streaming_active = False
+        elif msg_type in {"manual_record", "take_snapshot"} and callable(self._on_surveillance_action):
+            try:
+                threading.Thread(target=self._on_surveillance_action, args=(msg_type, msg), daemon=True).start()
+            except Exception:
+                logger.exception("WebSocket surveillance action handler failed")
 
     def _run_loop(self) -> None:
         try:
@@ -1659,6 +1846,8 @@ class EdgeWebSocketClient:
             try:
                 headers = signed_headers(self.device_secret, self.device_id, "GET", http_url)
                 with ws_connect(ws_url, additional_headers=headers, open_timeout=8, ping_interval=20, ping_timeout=10) as ws:
+                    with self._ws_lock:
+                        self._active_ws = ws
                     self.connected = True
                     backoff = 1.0
                     logger.info("Edge WebSocket control channel connected to %s", ws_url)
@@ -1666,7 +1855,8 @@ class EdgeWebSocketClient:
                         try:
                             raw = ws.recv(timeout=25)
                         except TimeoutError:
-                            ws.send(json.dumps({"type": "ping"}))
+                            with self._ws_lock:
+                                ws.send(json.dumps({"type": "ping"}))
                             continue
                         if isinstance(raw, bytes):
                             raw = raw.decode("utf-8", errors="ignore")
@@ -1676,7 +1866,10 @@ class EdgeWebSocketClient:
                 if not self._stop_event.is_set():
                     logger.debug("Edge WebSocket disconnected (%s); retrying in %.1fs", type(exc).__name__, backoff)
             finally:
+                with self._ws_lock:
+                    self._active_ws = None
                 self.connected = False
+                self.streaming_active = False
             self._stop_event.wait(backoff)
             backoff = min(backoff * 2.0, 30.0)
 
@@ -1820,6 +2013,26 @@ class SyncEngine:
             on_trigger_sync=self.downstream.perform_sync,
             on_rotate_secret=_apply_rotated_secret,
         )
+        self.recorder = None
+        self._last_live_push_mono: float = 0.0
+        if os.getenv("EDGE_CLIP_RECORDING_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
+            try:
+                from .recorder import EdgeClipRecorder
+                clip_dir = Path(os.getenv("EDGE_CLIP_DIR", str(Path(self.db_path).parent / "clips"))).expanduser()
+                self.recorder = EdgeClipRecorder(
+                    clip_dir,
+                    segment_seconds=int(os.getenv("EDGE_CLIP_SEGMENT_SECONDS", "60")),
+                    target_fps=float(os.getenv("EDGE_CLIP_FPS", "10.0")),
+                    on_clip_finalized=self.db.enqueue_clip,
+                )
+            except Exception:
+                logger.debug("EdgeClipRecorder initialization skipped", exc_info=True)
+
+        def _handle_surveillance_action(action: str, msg: Dict[str, Any]) -> None:
+            if action == "manual_record" and self.recorder is not None:
+                self.recorder.trigger_manual_recording(int(msg.get("duration_seconds") or 30))
+
+        self.ws_client._on_surveillance_action = _handle_surveillance_action
         ws_status_fn = lambda: bool(self.ws_client and self.ws_client.connected)
         self.upstream.ws_status_fn = ws_status_fn
         self.downstream.ws_status_fn = ws_status_fn
@@ -1845,9 +2058,94 @@ class SyncEngine:
         if self.ws_client is not None:
             self.ws_client._on_config_update = callback
 
+    @staticmethod
+    def _extract_detections(pipeline_result: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not isinstance(pipeline_result, dict):
+            return []
+        raw_items = pipeline_result.get("results")
+        if not isinstance(raw_items, list):
+            if pipeline_result.get("user_id") is not None or pipeline_result.get("bbox") is not None:
+                raw_items = [pipeline_result]
+            else:
+                raw_items = []
+        detections: List[Dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            uid_raw = item.get("user_id")
+            try:
+                uid = int(uid_raw) if uid_raw is not None and str(uid_raw).strip() != "" else None
+            except (TypeError, ValueError):
+                uid = None
+            conf = item.get("similarity") if item.get("similarity") is not None else item.get("confidence")
+            bbox = item.get("bbox")
+            detections.append(
+                {
+                    "track_id": item.get("track_id"),
+                    "user_id": uid,
+                    "recognition_status": "RECOGNIZED" if uid is not None else "UNKNOWN",
+                    "confidence": round(float(conf), 3) if conf is not None else None,
+                    "bbox": list(bbox) if isinstance(bbox, (list, tuple)) else None,
+                }
+            )
+        return detections
+
+    def publish_frame(self, frame: Any, pipeline_result: Optional[Dict[str, Any]] = None, *, fps: Optional[float] = None) -> None:
+        """Feed a camera frame into continuous MP4 recording and on-demand Live Wall WS relay."""
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return
+        detections = self._extract_detections(pipeline_result)
+        if self.recorder is not None:
+            try:
+                self.recorder.process_frame(frame, detections)
+            except Exception:
+                logger.debug("EdgeClipRecorder frame skipped", exc_info=True)
+
+        ws_client = self.ws_client
+        if ws_client is None or not ws_client.connected or not ws_client.streaming_active:
+            return
+        now_mono = time.monotonic()
+        max_fps = float(os.getenv("EDGE_LIVE_STREAM_MAX_FPS", "5.0"))
+        min_interval = 1.0 / max(1.0, min(max_fps, ws_client.stream_fps))
+        if (now_mono - self._last_live_push_mono) < min_interval:
+            return
+        self._last_live_push_mono = now_mono
+
+        try:
+            import cv2 as _cv2
+
+            fh, fw = frame.shape[:2]
+            target_w = min(fw, ws_client.stream_width)
+            send_frame = (
+                _cv2.resize(frame, (target_w, max(1, int(fh * (target_w / max(1, fw))))))
+                if target_w < fw
+                else frame
+            )
+            quality = int(os.getenv("EDGE_LIVE_STREAM_JPEG_QUALITY", "70"))
+            ok_jpg, buf = _cv2.imencode(".jpg", send_frame, [int(_cv2.IMWRITE_JPEG_QUALITY), quality])
+            if ok_jpg:
+                ws_client.send_live_frame(
+                    {
+                        "type": "live_frame",
+                        "jpeg_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
+                        "on_screen": detections,
+                        "person_count": len(detections),
+                        "fps": round(float(fps), 1) if fps is not None else round(ws_client.stream_fps, 1),
+                        "resolution": f"{fw}x{fh}",
+                        "timestamp": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat() + "Z",
+                    }
+                )
+        except Exception:
+            logger.debug("Access-control live frame push skipped", exc_info=True)
+
     def stop(self) -> None:
         if not self._running:
             return
+        if self.recorder is not None:
+            try:
+                self.recorder.flush()
+            except Exception:
+                pass
         if self.ws_client:
             self.ws_client.stop()
         if self.upstream:

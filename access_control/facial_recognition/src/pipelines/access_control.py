@@ -1069,6 +1069,7 @@ def main() -> None:
                 time.sleep(0.05)
                 continue
             result = pipeline.process_frame(frame, target_user_id=args.target_user_id)
+            sync_engine.publish_frame(frame, result)
             audio_coordinator.handle_access_result(result)
             if result.get("access_granted"):
                 door.unlock()

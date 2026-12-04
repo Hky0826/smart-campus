@@ -668,7 +668,10 @@ async def access_control_frame(
     async with _frame_semaphore:
         frame = await _decode_upload(file)
         try:
-            return access_pipeline().process_frame(frame, target_user_id=target_user_id)
+            result = access_pipeline().process_frame(frame, target_user_id=target_user_id)
+            if _sync_engine is not None:
+                _sync_engine.publish_frame(frame, result)
+            return result
         except Exception as exc:
             logger.exception("Access-control frame processing failed")
             raise HTTPException(status_code=503, detail="Frame processing unavailable") from exc
