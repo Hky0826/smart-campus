@@ -3,7 +3,6 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Building2,
-  Check,
   Cpu,
   Grid3x3,
   Layers,
@@ -20,6 +19,12 @@ import { cloudApi } from '../lib/cloudApi';
 import { isCorridorNode } from '../utils/nodeUtils';
 import { useToast } from '../providers/ToastProvider';
 import { StatusBadge } from '../components/ui/StatusBadge';
+import {
+  AccessGroupPicker,
+  buildGroupCategories,
+  getAccessGroupCategory,
+  getAccessGroupMeta,
+} from '../components/AccessGroupPicker';
 
 export function RbacMatrixPage() {
   const navigate = useNavigate();
@@ -32,6 +37,9 @@ export function RbacMatrixPage() {
   const [search, setSearch] = useState('');
   const [buildingFilter, setBuildingFilter] = useState('ALL');
   const [levelFilter, setLevelFilter] = useState('ALL');
+  const [policyFilter, setPolicyFilter] = useState('ALL'); // 'ALL' | 'ASSIGNED' | 'UNASSIGNED'
+  const [matrixGroupSearch, setMatrixGroupSearch] = useState('');
+  const [matrixGroupCategory, setMatrixGroupCategory] = useState('ASSIGNED_ONLY'); // 'ASSIGNED_ONLY' | 'ALL' | <category>
   const [busyKey, setBusyKey] = useState('');
 
   // Slide-over policy editor drawer for a single node or device
@@ -98,16 +106,65 @@ export function RbacMatrixPage() {
         n.room_label?.toLowerCase().includes(q) ||
         n.building_name?.toLowerCase().includes(q) ||
         String(n.floor_level || '').toLowerCase().includes(q);
-      return mB && mL && mQ;
+      const hasAnyGroup = (n.group_ids || []).length > 0;
+      const mP =
+        policyFilter === 'ALL' ||
+        (policyFilter === 'ASSIGNED' ? hasAnyGroup : !hasAnyGroup);
+      return mB && mL && mQ && mP;
     });
-  }, [nodes, search, buildingFilter, levelFilter]);
+  }, [nodes, search, buildingFilter, levelFilter, policyFilter]);
 
   const filteredDevices = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return devices.filter(
-      (d) => !q || d.device_name?.toLowerCase().includes(q) || d.device_id?.toLowerCase().includes(q)
-    );
-  }, [devices, search]);
+    return devices.filter((d) => {
+      const mQ = !q || d.device_name?.toLowerCase().includes(q) || d.device_id?.toLowerCase().includes(q);
+      const hasAnyGroup =
+        (d.group_ids || []).length > 0 ||
+        (!d.uses_device_override && (d.inherited_group_ids || []).length > 0);
+      const mP =
+        policyFilter === 'ALL' ||
+        (policyFilter === 'ASSIGNED' ? hasAnyGroup : !hasAnyGroup);
+      return mQ && mP;
+    });
+  }, [devices, search, policyFilter]);
+
+  const groupCategories = useMemo(() => buildGroupCategories(groups), [groups]);
+
+  const assignedGroupIdsInView = useMemo(() => {
+    const ids = new Set();
+    const sourceRows = mode === 'node' ? filteredNodes : filteredDevices;
+    for (const item of sourceRows) {
+      for (const gid of item.group_ids || []) ids.add(gid);
+      if (mode === 'device' && !item.uses_device_override) {
+        for (const gid of item.inherited_group_ids || []) ids.add(gid);
+      }
+    }
+    return ids;
+  }, [mode, filteredNodes, filteredDevices]);
+
+  const visibleMatrixGroups = useMemo(() => {
+    const q = matrixGroupSearch.trim().toLowerCase();
+    // If ASSIGNED_ONLY has 0 assigned groups and user hasn't typed a search, fall back to General so the matrix isn't blank
+    const effectiveCategory =
+      matrixGroupCategory === 'ASSIGNED_ONLY' && assignedGroupIdsInView.size === 0 && !q
+        ? 'General'
+        : matrixGroupCategory;
+
+    return groups.filter((g) => {
+      if (q) {
+        const meta = getAccessGroupMeta(g);
+        const hay = [g.group_name, ...meta.roleNames, ...meta.ruleSummaries].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (effectiveCategory === 'ASSIGNED_ONLY') {
+        return assignedGroupIdsInView.has(g.group_id);
+      }
+      if (effectiveCategory !== 'ALL') {
+        return getAccessGroupCategory(g) === effectiveCategory;
+      }
+      return true;
+    });
+  }, [groups, matrixGroupSearch, matrixGroupCategory, assignedGroupIdsInView]);
 
   const activeDrawerItem = useMemo(() => {
     if (!drawerTarget) return null;
@@ -282,13 +339,25 @@ export function RbacMatrixPage() {
             </select>
           )}
 
-          {(search || buildingFilter !== 'ALL' || levelFilter !== 'ALL') && (
+          <select
+            value={policyFilter}
+            onChange={(e) => setPolicyFilter(e.target.value)}
+            aria-label="Filter by group assignment"
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
+          >
+            <option value="ALL">All Policies</option>
+            <option value="ASSIGNED">Has Groups Assigned</option>
+            <option value="UNASSIGNED">No Groups Assigned</option>
+          </select>
+
+          {(search || buildingFilter !== 'ALL' || levelFilter !== 'ALL' || policyFilter !== 'ALL') && (
             <button
               type="button"
               onClick={() => {
                 setSearch('');
                 setBuildingFilter('ALL');
                 setLevelFilter('ALL');
+                setPolicyFilter('ALL');
               }}
               className="text-xs font-semibold text-slate-500 hover:text-indigo-600 px-2 py-1"
             >
@@ -468,39 +537,19 @@ export function RbacMatrixPage() {
                             </button>
 
                             {quickGroupRow === rowKey && (
-                              <div className="absolute left-0 top-full mt-1.5 z-30 w-60 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-1.5 space-y-0.5">
-                                {groups.length === 0 ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => navigate('/dashboard/roles?tab=groups')}
-                                    className="w-full px-3 py-2 text-left text-xs font-semibold text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/10 rounded-lg"
-                                  >
-                                    + Create your first Access Group
-                                  </button>
-                                ) : (
-                                  groups.map((g) => {
-                                    const isAssigned = (item.group_ids || []).includes(g.group_id);
-                                    return (
-                                      <button
-                                        key={g.group_id}
-                                        type="button"
-                                        disabled={Boolean(busyKey)}
-                                        onClick={() => handleToggleGroup(mode, targetId, g.group_id, isAssigned)}
-                                        className="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
-                                      >
-                                        <div className="min-w-0 pr-2">
-                                          <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                                            {g.group_name}
-                                          </div>
-                                          <div className="text-[10px] text-slate-400">
-                                            {g.role_ids.length} role{g.role_ids.length === 1 ? '' : 's'} · {g.user_count} user{g.user_count === 1 ? '' : 's'}
-                                          </div>
-                                        </div>
-                                        {isAssigned && <Check className="w-3.5 h-3.5 text-indigo-600 shrink-0" />}
-                                      </button>
-                                    );
-                                  })
-                                )}
+                              <div className="absolute left-0 top-full mt-1.5 z-40 w-80 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl p-2">
+                                <AccessGroupPicker
+                                  groups={groups}
+                                  assignedIds={item.group_ids || []}
+                                  inheritedIds={!isNode && !hasOverrides ? item.inherited_group_ids || [] : []}
+                                  onToggle={(gid, isAssigned) => handleToggleGroup(mode, targetId, gid, isAssigned)}
+                                  disabled={Boolean(busyKey)}
+                                  compact
+                                  hideAssignedChips
+                                  autoFocusSearch
+                                  maxListHeightClass="max-h-64"
+                                  onManageGroups={() => navigate('/dashboard/roles?tab=groups')}
+                                />
                               </div>
                             )}
                           </div>
@@ -560,24 +609,106 @@ export function RbacMatrixPage() {
           </div>
         </div>
       ) : (
-        /* OPTIONAL COMPACT GRID MATRIX VIEW */
+        /* COMPACT GRID MATRIX VIEW */
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
+          {matrixDimension === 'groups' && (
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mr-1">
+                  Columns:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setMatrixGroupCategory('ASSIGNED_ONLY')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                    matrixGroupCategory === 'ASSIGNED_ONLY'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-indigo-400'
+                  }`}
+                >
+                  Assigned ({assignedGroupIdsInView.size})
+                </button>
+                {groupCategories.map((cat) => (
+                  <button
+                    key={cat.name}
+                    type="button"
+                    onClick={() => setMatrixGroupCategory(cat.name)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                      matrixGroupCategory === cat.name
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-indigo-400'
+                    }`}
+                  >
+                    {cat.name} ({cat.count})
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setMatrixGroupCategory('ALL')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                    matrixGroupCategory === 'ALL'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-indigo-400'
+                  }`}
+                >
+                  All ({groups.length})
+                </button>
+              </div>
+
+              <div className="relative min-w-[200px] max-w-xs flex-1 sm:flex-initial">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={matrixGroupSearch}
+                  onChange={(e) => setMatrixGroupSearch(e.target.value)}
+                  placeholder="Filter group columns..."
+                  className="w-full pl-8 pr-7 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                />
+                {matrixGroupSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setMatrixGroupSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="overflow-x-auto scrollbar-thin">
             <table className="w-full text-left text-sm border-collapse">
               <thead className="bg-slate-50/95 dark:bg-slate-900/95 border-b border-slate-200 dark:border-slate-800">
                 <tr>
-                  <th className="py-3 px-4 text-xs font-bold uppercase tracking-wider text-slate-500 min-w-[230px]">
+                  <th className="sticky left-0 z-20 bg-slate-50 dark:bg-slate-900 py-3 px-4 text-xs font-bold uppercase tracking-wider text-slate-500 min-w-[230px] border-r border-slate-200/80 dark:border-slate-800 shadow-[2px_0_6px_-2px_rgba(0,0,0,0.06)]">
                     {mode === 'node' ? 'Location / Room' : 'Edge Device'}
                   </th>
                   {matrixDimension === 'groups'
-                    ? groups.map((g) => (
-                        <th key={g.group_id} className="py-3 px-4 text-center min-w-[130px]">
-                          <div className="text-xs font-extrabold text-slate-800 dark:text-slate-200">{g.group_name}</div>
-                          <div className="text-[10px] font-mono text-slate-400">
-                            {g.role_ids.length}R · {g.user_count}U
-                          </div>
+                    ? visibleMatrixGroups.length === 0 ? (
+                        <th className="py-3 px-4 text-xs font-medium text-slate-400">
+                          No group columns match the current filter.
                         </th>
-                      ))
+                      ) : (
+                        visibleMatrixGroups.map((g) => {
+                          const meta = getAccessGroupMeta(g);
+                          return (
+                            <th key={g.group_id} className="py-3 px-3 text-center min-w-[140px] max-w-[180px]">
+                              <div
+                                className="text-xs font-extrabold text-slate-800 dark:text-slate-200 truncate"
+                                title={g.group_name}
+                              >
+                                {g.group_name}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-400 truncate" title={meta.summaryLine}>
+                                {meta.dynamicUserCount > 0
+                                  ? `${meta.dynamicUserCount} dyn`
+                                  : `${meta.roleCount}R · ${meta.staticUserCount}U`}
+                              </div>
+                            </th>
+                          );
+                        })
+                      )
                     : roles.map((r) => (
                         <th key={r.role_id} className="py-3 px-4 text-center min-w-[110px]">
                           <div className="text-xs font-extrabold uppercase text-slate-800 dark:text-slate-200">{r.role_name}</div>
@@ -592,8 +723,8 @@ export function RbacMatrixPage() {
                   const targetId = isNode ? item.node_id : item.device_id;
                   const hasOverrides = !isNode && Boolean(item.uses_device_override);
                   return (
-                    <tr key={targetId} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-4">
+                    <tr key={targetId} className="group hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                      <td className="sticky left-0 z-10 bg-white dark:bg-slate-900 group-hover:bg-slate-50 dark:group-hover:bg-slate-800/80 py-3 px-4 border-r border-slate-200/80 dark:border-slate-800 shadow-[2px_0_6px_-2px_rgba(0,0,0,0.06)]">
                         <div className="font-bold text-slate-900 dark:text-slate-100">
                           {isNode ? item.room_label : item.device_name}
                         </div>
@@ -604,24 +735,28 @@ export function RbacMatrixPage() {
                         </div>
                       </td>
                       {matrixDimension === 'groups'
-                        ? groups.map((g) => {
-                            const assigned = (item.group_ids || []).includes(g.group_id);
-                            const inherited = !isNode && !hasOverrides && (item.inherited_group_ids || []).includes(g.group_id);
-                            return (
-                              <td key={g.group_id} className="py-3 px-4 text-center">
-                                <div className="flex flex-col items-center gap-0.5">
-                                  <input
-                                    type="checkbox"
-                                    disabled={busyKey === `group:${mode}:${targetId}:${g.group_id}`}
-                                    checked={assigned}
-                                    onChange={() => handleToggleGroup(mode, targetId, g.group_id, assigned)}
-                                    className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                                  />
-                                  {inherited && <span className="text-[9px] font-semibold text-emerald-600">via node</span>}
-                                </div>
-                              </td>
-                            );
-                          })
+                        ? visibleMatrixGroups.length === 0 ? (
+                            <td className="py-3 px-4 text-xs text-slate-400">—</td>
+                          ) : (
+                            visibleMatrixGroups.map((g) => {
+                              const assigned = (item.group_ids || []).includes(g.group_id);
+                              const inherited = !isNode && !hasOverrides && (item.inherited_group_ids || []).includes(g.group_id);
+                              return (
+                                <td key={g.group_id} className="py-3 px-3 text-center">
+                                  <div className="flex flex-col items-center gap-0.5">
+                                    <input
+                                      type="checkbox"
+                                      disabled={busyKey === `group:${mode}:${targetId}:${g.group_id}`}
+                                      checked={assigned}
+                                      onChange={() => handleToggleGroup(mode, targetId, g.group_id, assigned)}
+                                      className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                                    />
+                                    {inherited && <span className="text-[9px] font-semibold text-emerald-600">via node</span>}
+                                  </div>
+                                </td>
+                              );
+                            })
+                          )
                         : roles.map((r) => {
                             const direct = (item.role_ids || []).includes(r.role_id);
                             const viaGroup = !direct && (item.group_role_ids || []).includes(r.role_id);
@@ -696,6 +831,9 @@ export function RbacMatrixPage() {
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
                     <Layers className="w-3.5 h-3.5 text-indigo-500" /> Access Groups
+                    <span className="text-[10px] font-semibold text-slate-400 normal-case">
+                      ({(activeDrawerItem.group_ids || []).length} assigned)
+                    </span>
                   </span>
                   <button
                     type="button"
@@ -705,58 +843,20 @@ export function RbacMatrixPage() {
                     Manage Groups
                   </button>
                 </div>
-                {groups.length === 0 ? (
-                  <p className="text-xs text-slate-400">No access groups created yet.</p>
-                ) : (
-                  <div className="space-y-2">
-                    {groups.map((g) => {
-                      const assigned = (activeDrawerItem.group_ids || []).includes(g.group_id);
-                      const inherited =
-                        drawerTarget.type === 'device' &&
-                        !activeDrawerItem.uses_device_override &&
-                        (activeDrawerItem.inherited_group_ids || []).includes(g.group_id);
-                      return (
-                        <label
-                          key={g.group_id}
-                          className={`flex items-center justify-between p-3 rounded-xl border cursor-pointer transition-colors ${
-                            assigned
-                              ? 'border-indigo-300 dark:border-indigo-500/40 bg-indigo-50/50 dark:bg-indigo-500/10'
-                              : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                          }`}
-                        >
-                          <div>
-                            <div className="text-sm font-bold text-slate-900 dark:text-slate-100">{g.group_name}</div>
-                            <div className="text-[11px] text-slate-500">
-                              {g.role_names.length ? g.role_names.join(', ') : 'No whole roles'}
-                              {g.dynamic_user_count > 0 ? ` · ${g.dynamic_user_count} via dynamic rule${g.dynamic_user_count === 1 ? '' : 's'}` : ''}
-                              {g.user_count > 0 ? ` · +${g.user_count} user${g.user_count === 1 ? '' : 's'}` : ''}
-                              {inherited && ' · Inherited from node'}
-                            </div>
-                            {Array.isArray(g.rule_summaries) && g.rule_summaries.length > 0 && (
-                              <div className="flex flex-wrap gap-1 mt-1">
-                                {g.rule_summaries.map((rs, idx) => (
-                                  <span
-                                    key={idx}
-                                    className="inline-flex items-center px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-500/15 text-[10px] font-semibold text-violet-700 dark:text-violet-300"
-                                  >
-                                    {rs}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                          <input
-                            type="checkbox"
-                            disabled={Boolean(busyKey)}
-                            checked={assigned}
-                            onChange={() => handleToggleGroup(drawerTarget.type, drawerTarget.id, g.group_id, assigned)}
-                            className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
-                          />
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
+                <AccessGroupPicker
+                  groups={groups}
+                  assignedIds={activeDrawerItem.group_ids || []}
+                  inheritedIds={
+                    drawerTarget.type === 'device' && !activeDrawerItem.uses_device_override
+                      ? activeDrawerItem.inherited_group_ids || []
+                      : []
+                  }
+                  onToggle={(gid, isAssigned) => handleToggleGroup(drawerTarget.type, drawerTarget.id, gid, isAssigned)}
+                  disabled={Boolean(busyKey)}
+                  maxListHeightClass="max-h-72"
+                  emptyLabel="No access groups assigned to this policy."
+                  onManageGroups={() => navigate('/dashboard/roles?tab=groups')}
+                />
               </div>
 
               {/* Section 2: Individual Roles */}

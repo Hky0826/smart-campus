@@ -20,6 +20,11 @@ import { useToast } from '../providers/ToastProvider';
 import { DataTable } from '../components/ui/DataTable';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+import {
+  buildGroupCategories,
+  getAccessGroupCategory,
+  getAccessGroupMeta,
+} from '../components/AccessGroupPicker';
 
 const STUDY_LEVELS = ['FOUNDATION', 'DIPLOMA', 'DEGREE', 'MASTER', 'PHD', 'OTHER'];
 const STAFF_TYPES = ['ADMINISTRATIVE', 'TECHNICAL', 'SECURITY', 'FACILITIES', 'OTHER'];
@@ -96,6 +101,10 @@ export function RolesPage() {
   const [userQuery, setUserQuery] = useState('');
   const [savingGroup, setSavingGroup] = useState(false);
   const [deleteGroupTarget, setDeleteGroupTarget] = useState(null);
+
+  // Access Group list filters
+  const [groupSearch, setGroupSearch] = useState('');
+  const [groupCategory, setGroupCategory] = useState('ALL');
 
   // Live rule preview state
   const [previewData, setPreviewData] = useState(null);
@@ -505,6 +514,24 @@ export function RolesPage() {
     []
   );
 
+  const groupCategories = useMemo(() => buildGroupCategories(groups), [groups]);
+
+  const filteredGroups = useMemo(() => {
+    const q = groupSearch.trim().toLowerCase();
+    return groups.filter((g) => {
+      if (groupCategory !== 'ALL' && getAccessGroupCategory(g) !== groupCategory) {
+        return false;
+      }
+      if (!q) return true;
+      const meta = getAccessGroupMeta(g);
+      const hay = [g.group_name, g.description, ...meta.roleNames, ...meta.ruleSummaries]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [groups, groupSearch, groupCategory]);
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -577,7 +604,64 @@ export function RolesPage() {
       {activeTab === 'roles' ? (
         <DataTable columns={roleColumns} data={roles} loading={loadingRoles} total={roles.length} />
       ) : (
-        <DataTable columns={groupColumns} data={groups} loading={loadingGroups} total={groups.length} />
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setGroupCategory('ALL')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors ${
+                  groupCategory === 'ALL'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                }`}
+              >
+                All ({groups.length})
+              </button>
+              {groupCategories.map((cat) => (
+                <button
+                  key={cat.name}
+                  type="button"
+                  onClick={() => setGroupCategory(cat.name)}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors ${
+                    groupCategory === cat.name
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {cat.name} ({cat.count})
+                </button>
+              ))}
+            </div>
+
+            <div className="relative min-w-[220px] flex-1 sm:flex-initial sm:w-72">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={groupSearch}
+                onChange={(e) => setGroupSearch(e.target.value)}
+                placeholder="Search groups, rules, or faculties..."
+                className="w-full pl-8 pr-7 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs"
+              />
+              {groupSearch && (
+                <button
+                  type="button"
+                  onClick={() => setGroupSearch('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <DataTable
+            columns={groupColumns}
+            data={filteredGroups}
+            loading={loadingGroups}
+            total={filteredGroups.length}
+          />
+        </div>
       )}
 
       {/* Role Edit Modal (Description only for system roles) */}

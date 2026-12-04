@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { NODE_TYPES } from '../constants/mapConstants';
 import { NodeSelector } from './NodeSelector/NodeSelector';
+import { AccessGroupPicker } from './AccessGroupPicker';
 
 export function PropertiesPanel({
   appMode,
@@ -254,45 +255,30 @@ export function PropertiesPanel({
 
                 {/* Node Access Groups */}
                 <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                  <div className="flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 text-indigo-500" />
-                    <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                      Access Groups
-                    </h4>
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-indigo-500" />
+                      <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                        Access Groups
+                      </h4>
+                    </div>
+                    <span className="text-[10px] font-semibold text-slate-400">
+                      {(activeObj.assigned_group_ids || []).length} assigned
+                    </span>
                   </div>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     Assign reusable access groups to grant multiple roles or users at once.
                   </p>
-                  <div className="space-y-1.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60">
-                    {accessGroupsList.length === 0 ? (
-                      <p className="text-[11px] text-slate-400">No access groups created yet.</p>
-                    ) : (
-                      accessGroupsList.map((grp) => {
-                        const checked = (activeObj.assigned_group_ids || []).includes(grp.group_id);
-                        return (
-                          <label
-                            key={grp.group_id}
-                            className="flex items-start gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer select-none py-0.5"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => handleGroupToggle && handleGroupToggle(grp.group_id)}
-                              className="w-3.5 h-3.5 mt-0.5 rounded accent-indigo-600 cursor-pointer"
-                            />
-                            <div className="min-w-0">
-                              <div className="font-semibold text-slate-800 dark:text-slate-200 truncate">
-                                {grp.group_name}
-                              </div>
-                              <div className="text-[10px] text-slate-400">
-                                {(grp.roles || []).length} role{(grp.roles || []).length === 1 ? '' : 's'} · {(grp.users || []).length} user{(grp.users || []).length === 1 ? '' : 's'}
-                              </div>
-                            </div>
-                          </label>
-                        );
-                      })
-                    )}
-                  </div>
+                  <AccessGroupPicker
+                    groups={accessGroupsList}
+                    assignedIds={activeObj.assigned_group_ids || []}
+                    onToggle={(gid) => handleGroupToggle && handleGroupToggle(gid)}
+                    collapsible
+                    defaultExpanded={false}
+                    compact
+                    maxListHeightClass="max-h-56"
+                    emptyLabel="No access groups assigned to this room."
+                  />
                 </div>
 
                 {/* Node RBAC (Individual Roles) */}

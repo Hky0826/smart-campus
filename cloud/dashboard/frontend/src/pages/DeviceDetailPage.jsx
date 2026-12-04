@@ -9,6 +9,7 @@ import { DevicePairingModal } from '../components/DevicePairingModal';
 import { AccessControlSettingsCard } from '../components/AccessControlSettingsCard';
 import { DoorControlCard } from '../components/DoorControlCard';
 import { AccessScheduleCard } from '../components/AccessScheduleCard';
+import { AccessGroupPicker } from '../components/AccessGroupPicker';
 
 export function DeviceDetailPage() {
   const { deviceId } = useParams();
@@ -299,10 +300,13 @@ export function DeviceDetailPage() {
           </p>
 
           {/* Access Groups */}
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
                 <Layers className="w-3 h-3" /> Access Groups
+                <span className="text-[10px] font-semibold text-slate-400 normal-case">
+                  ({assignedGroupIds.length} assigned)
+                </span>
               </span>
               <button
                 type="button"
@@ -312,34 +316,18 @@ export function DeviceDetailPage() {
                 Manage
               </button>
             </div>
-            {groups.length === 0 ? (
-              <p className="text-xs text-slate-400">No access groups created yet.</p>
-            ) : (
-              groups.map((g) => {
-                const assigned = assignedGroupIds.includes(g.group_id);
-                const inherited = !dev.uses_device_override && inheritedGroupIds.includes(g.group_id);
-                return (
-                  <label
-                    key={g.group_id}
-                    className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                  >
-                    <div>
-                      <div className="text-sm font-bold text-slate-900 dark:text-slate-100">{g.group_name}</div>
-                      <div className="text-[11px] text-slate-500">
-                        {(g.roles || []).length} role{(g.roles || []).length === 1 ? '' : 's'} · {(g.users || []).length} user{(g.users || []).length === 1 ? '' : 's'}
-                        {inherited && ' · Inherited from node'}
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={assigned}
-                      onChange={() => handleToggleGroup(g.group_id, assigned)}
-                      className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                    />
-                  </label>
-                );
-              })
-            )}
+            <AccessGroupPicker
+              groups={groups}
+              assignedIds={assignedGroupIds}
+              inheritedIds={!dev.uses_device_override ? inheritedGroupIds : []}
+              onToggle={(gid, isAssigned) => handleToggleGroup(gid, isAssigned)}
+              collapsible
+              defaultExpanded={false}
+              compact
+              maxListHeightClass="max-h-60"
+              emptyLabel="No access groups assigned to this device."
+              onManageGroups={() => navigate('/dashboard/roles?tab=groups')}
+            />
           </div>
 
           {/* Individual Roles */}
