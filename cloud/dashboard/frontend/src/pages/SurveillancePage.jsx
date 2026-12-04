@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -18,6 +18,7 @@ import {
   History,
   Play,
   Plus,
+  QrCode,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -30,6 +31,8 @@ import {
 import { cloudApi, formatDateTime } from '../lib/cloudApi';
 import { useToast } from '../providers/ToastProvider';
 import { StatusBadge } from '../components/ui/StatusBadge';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+import { DevicePairingModal } from '../components/DevicePairingModal';
 import { LiveSecurityAlertsCard } from '../components/LiveSecurityAlertsCard';
 import { LiveCameraTile } from '../components/surveillance/LiveCameraTile';
 import { EvidenceVideoModal } from '../components/surveillance/EvidenceVideoModal';
@@ -62,12 +65,25 @@ function isoRangeFromPreset(preset) {
   return { start: start.toISOString(), end: now.toISOString() };
 }
 
+const VALID_SECTIONS = new Set(['live', 'search', 'history', 'watchlist', 'cameras']);
+
 export function SurveillancePage() {
+  const { section } = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const toast = useToast();
 
-  const [activeTab, setActiveTab] = useState('live'); // 'live' | 'search' | 'history' | 'watchlist' | 'storage'
+  const activeTab = VALID_SECTIONS.has(section) ? section : 'live';
+  const setActiveTab = (next) => navigate(`/dashboard/surveillance/${next}`);
+
+  // Surveillance Camera provisioning, pairing & deletion state
+  const [createCamOpen, setCreateCamOpen] = useState(false);
+  const [newCamName, setNewCamName] = useState('');
+  const [newCamNodeId, setNewCamNodeId] = useState('');
+  const [newCamIp, setNewCamIp] = useState('');
+  const [savingCam, setSavingCam] = useState(false);
+  const [pairingDetails, setPairingDetails] = useState(null);
+  const [deleteCamTarget, setDeleteCamTarget] = useState(null);
 
   // Live Wall state
   const [liveCategory, setLiveCategory] = useState('ALL'); // 'ALL' | 'SURVEILLANCE' | 'ACCESS_CONTROL'
@@ -283,12 +299,90 @@ export function SurveillancePage() {
     enabled: activeTab === 'watchlist',
   });
 
-  // 7. Storage Stats Query
+  // 7. Storage Stats & Nodes Query (for Cameras & Storage section)
   const { data: storageStats, isLoading: loadingStorage, refetch: refetchStorage } = useQuery({
     queryKey: ['surveillance-storage-stats'],
     queryFn: () => cloudApi.get('/api/surveillance/storage/stats'),
-    enabled: activeTab === 'storage',
+    enabled: activeTab === 'cameras',
   });
+
+  const { data: campusNodes = [] } = useQuery({
+    queryKey: ['ref-nodes'],
+    queryFn: () => cloudApi.get('/api/refs/nodes'),
+    enabled: createCamOpen,
+    staleTime: 60_000,
+  });
+
+  const handleCreateSurveillanceCamera = async (e) => {
+    e.preventDefault();
+    setSavingCam(true);
+    try {
+      const created = await cloudApi.post('/api/infra/devices', {
+        device_name: newCamName.trim(),
+        device_type: 'SURVEILLANCE_CAM',
+        node_id: parseInt(newCamNodeId, 10),
+        ip_address: newCamIp.trim() || null,
+        is_active: true,
+      });
+      toast.success(`Provisioned surveillance camera ${created.device_name}.`);
+      if (created.pairing_code || created.provisioned_secret) {
+        setPairingDetails({
+          device_id: created.device_id,
+          device_name: created.device_name,
+          secret: created.provisioned_secret || '',
+          pairing_code: created.pairing_code || '',
+          pairing_expires_at: created.pairing_expires_at || '',
+          pairing_qr_payload: created.pairing_qr_payload || '',
+          pairing_qr_svg_data_uri: created.pairing_qr_svg_data_uri || '',
+          paired: false,
+        });
+      }
+      setCreateCamOpen(false);
+      setNewCamName('');
+      setNewCamNodeId('');
+      setNewCamIp('');
+      refetchCameras();
+      refetchStorage();
+      queryClient.invalidateQueries({ queryKey: ['devices'] });
+    } catch (err) {
+      toast.error(err.message || 'Failed to provision surveillance camera.');
+    } finally {
+      setSavingCam(false);
+    }
+  };
+
+  const handleIssueCamPairingCode = async (cam) => {
+    try {
+      const res = await cloudApi.post(`/api/infra/devices/${cam.device_id}/pairing-code`, {});
+      setPairingDetails({
+        device_id: res.device_id,
+        device_name: res.device_name,
+        secret: '',
+        pairing_code: res.pairing_code || '',
+        pairing_expires_at: res.pairing_expires_at || '',
+        pairing_qr_payload: res.pairing_qr_payload || '',
+        pairing_qr_svg_data_uri: res.pairing_qr_svg_data_uri || '',
+        paired: false,
+      });
+    } catch (err) {
+      toast.error(err.message || 'Failed to generate pairing code.');
+    }
+  };
+
+  const handleDeleteSurveillanceCamera = async () => {
+    if (!deleteCamTarget) return;
+    try {
+      const res = await cloudApi.delete(`/api/infra/devices/${deleteCamTarget.device_id}`);
+      toast.success(res.detail || 'Surveillance camera removed.');
+      refetchCameras();
+      refetchStorage();
+      queryClient.invalidateQueries({ queryKey: ['devices'] });
+    } catch (err) {
+      toast.error(err.message || 'Failed to remove camera.');
+    } finally {
+      setDeleteCamTarget(null);
+    }
+  };
 
   // Derived On-Screen Roster for Live Wall
   const liveRoster = useMemo(() => {
@@ -399,14 +493,24 @@ export function SurveillancePage() {
         <div>
           <h1 className="text-2xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight flex items-center gap-2.5">
             <Video className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
-            Surveillance Operations Center
+            {activeTab === 'live'
+              ? 'Surveillance — Live Wall'
+              : activeTab === 'search'
+                ? 'Surveillance — Person Footage Search'
+                : activeTab === 'history'
+                  ? 'Surveillance — Camera History'
+                  : activeTab === 'watchlist'
+                    ? 'Surveillance — Watchlist & Alerts'
+                    : 'Surveillance — Cameras & 90-Day Storage'}
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Live multi-camera wall (Surveillance &amp; Access Gates), real-time on-screen identities, person footage search, 24h camera history, and 90-day evidence management.
+            {activeTab === 'cameras'
+              ? 'Provision and pair dedicated surveillance cameras, monitor storage usage, and run 90-day footage retention cleanup.'
+              : 'Live multi-camera wall (Surveillance & Access Gates), real-time on-screen identities, person footage search, and 24h camera history.'}
           </p>
         </div>
 
-        {/* Summary KPI Chips */}
+        {/* Summary KPI Chips & Quick Add Camera */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-bold flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-500" />
@@ -418,39 +522,20 @@ export function SurveillancePage() {
           <div className="px-3 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center gap-1.5">
             <Cpu className="w-3.5 h-3.5" /> {summary.access_control_count} Access Gates
           </div>
-          <div className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-bold flex items-center gap-1.5">
-            <Users className="w-3.5 h-3.5 text-indigo-500" /> {liveRoster.length} On Screen
-          </div>
-        </div>
-      </div>
-
-      {/* Primary Module Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-        {[
-          { id: 'live', label: 'Live Wall', icon: Video },
-          { id: 'search', label: 'Person Footage Search', icon: Search },
-          { id: 'history', label: 'Camera History', icon: History },
-          { id: 'watchlist', label: 'Watchlist & Alerts', icon: ShieldAlert },
-          { id: 'storage', label: 'Cameras & 90-Day Storage', icon: HardDrive },
-        ].map((tab) => {
-          const IconComp = tab.icon;
-          const active = activeTab === tab.id;
-          return (
+          {activeTab === 'cameras' ? (
             <button
-              key={tab.id}
               type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors ${
-                active
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
+              onClick={() => setCreateCamOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs"
             >
-              <IconComp className="w-3.5 h-3.5" />
-              {tab.label}
+              <Plus className="w-3.5 h-3.5" /> Add Surveillance Camera
             </button>
-          );
-        })}
+          ) : (
+            <div className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-bold flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-indigo-500" /> {liveRoster.length} On Screen
+            </div>
+          )}
+        </div>
       </div>
 
       {/* ==========================================
@@ -1414,9 +1499,9 @@ export function SurveillancePage() {
       )}
 
       {/* ==========================================
-          TAB 5: CAMERAS & 90-DAY STORAGE RETENTION
+          TAB 5: SURVEILLANCE CAMERAS & 90-DAY STORAGE
           ========================================== */}
-      {activeTab === 'storage' && (
+      {activeTab === 'cameras' && (
         <div className="space-y-5">
           {/* Storage KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1489,27 +1574,50 @@ export function SurveillancePage() {
             </div>
           </div>
 
-          {/* Per-Camera Storage & Fleet Table */}
+          {/* Surveillance Cameras Fleet & Storage Table */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100">Camera Fleet &amp; Storage Breakdown</h3>
-              <button
-                type="button"
-                onClick={() => {
-                  refetchCameras();
-                  refetchStorage();
-                }}
-                className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 hover:underline"
-              >
-                <RefreshCw className="w-3.5 h-3.5" /> Refresh
-              </button>
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
+                  Surveillance Cameras ({surveillanceCameras.length})
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Dedicated ceiling/corridor surveillance cameras. Manage door gates &amp; kiosks under{' '}
+                  <button
+                    type="button"
+                    onClick={() => navigate('/dashboard/devices')}
+                    className="font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
+                  >
+                    Access Control → Edge Devices
+                  </button>
+                  .
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    refetchCameras();
+                    refetchStorage();
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:border-indigo-400"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreateCamOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Camera
+                </button>
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
                 <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-500">
                   <tr>
                     <th className="py-3 px-4">Camera</th>
-                    <th className="py-3 px-4">Source Type</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4">Location</th>
                     <th className="py-3 px-4">Clips</th>
@@ -1518,23 +1626,31 @@ export function SurveillancePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {loadingStorage && allCameras.length === 0 ? (
+                  {loadingStorage && surveillanceCameras.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-8 text-center text-slate-400">
-                        Loading fleet storage...
+                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                        Loading surveillance cameras...
+                      </td>
+                    </tr>
+                  ) : surveillanceCameras.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-10 text-center space-y-2">
+                        <div className="text-slate-500 font-semibold">No surveillance cameras added yet.</div>
+                        <button
+                          type="button"
+                          onClick={() => setCreateCamOpen(true)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white"
+                        >
+                          <Plus className="w-3.5 h-3.5" /> Add Your First Surveillance Camera
+                        </button>
                       </td>
                     </tr>
                   ) : (
-                    allCameras.map((cam) => (
+                    surveillanceCameras.map((cam) => (
                       <tr key={cam.device_id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                         <td className="py-3 px-4">
                           <div className="font-bold text-slate-900 dark:text-slate-100">{cam.device_name}</div>
                           <div className="font-mono text-[10px] text-slate-500">{cam.device_id}</div>
-                        </td>
-                        <td className="py-3 px-4">
-                          <StatusBadge variant={cam.camera_category === 'SURVEILLANCE' ? 'info' : 'success'}>
-                            {cam.camera_category === 'SURVEILLANCE' ? 'Surveillance Cam' : 'Access Control Gate'}
-                          </StatusBadge>
                         </td>
                         <td className="py-3 px-4">
                           <StatusBadge variant={cam.is_online ? 'success' : 'warning'} dot>
@@ -1547,24 +1663,42 @@ export function SurveillancePage() {
                         </td>
                         <td className="py-3 px-4 font-mono font-bold">{cam.clip_count}</td>
                         <td className="py-3 px-4 font-mono">{formatBytes(cam.storage_bytes)}</td>
-                        <td className="py-3 px-4 text-right space-x-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setHistoryCameraId(cam.device_id);
-                              setActiveTab('history');
-                            }}
-                            className="text-indigo-600 dark:text-indigo-400 font-bold hover:underline"
-                          >
-                            History
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => navigate(`/dashboard/devices/${cam.device_id}`)}
-                            className="text-slate-600 dark:text-slate-300 font-bold hover:underline"
-                          >
-                            Manage
-                          </button>
+                        <td className="py-3 px-4 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleIssueCamPairingCode(cam)}
+                              title="Pair / Show QR Code"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25"
+                            >
+                              <QrCode className="w-3 h-3" /> Pair
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setHistoryCameraId(cam.device_id);
+                                setActiveTab('history');
+                              }}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                            >
+                              History
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/dashboard/devices/${cam.device_id}`)}
+                              className="px-2 py-1 rounded-lg text-[11px] font-semibold border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                            >
+                              Detail
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteCamTarget(cam)}
+                              title="Remove camera"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -1575,6 +1709,107 @@ export function SurveillancePage() {
           </div>
         </div>
       )}
+
+      {/* Provision Surveillance Camera Modal */}
+      {createCamOpen && (
+        <div
+          className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-900/50 p-4"
+          onClick={() => setCreateCamOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <Camera className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Add Surveillance Camera
+                </h3>
+              </div>
+              <button type="button" onClick={() => setCreateCamOpen(false)} className="p-1 text-slate-400">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateSurveillanceCamera} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Camera Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={newCamName}
+                  onChange={(e) => setNewCamName(e.target.value)}
+                  placeholder="e.g. Main Lobby Ceiling Cam 1"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Campus Location Node *</label>
+                <select
+                  required
+                  value={newCamNodeId}
+                  onChange={(e) => setNewCamNodeId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                >
+                  <option value="">Select location...</option>
+                  {campusNodes.map((n) => (
+                    <option key={n.node_id} value={n.node_id}>
+                      {n.room_label || `Node #${n.node_id}`} ({n.node_type})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-500 mb-1">IP Address (Optional)</label>
+                <input
+                  type="text"
+                  value={newCamIp}
+                  onChange={(e) => setNewCamIp(e.target.value)}
+                  placeholder="192.168.1.60"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Device type is automatically set to <code>SURVEILLANCE_CAM</code> with continuous 60-second footage recording and QR pairing.
+              </p>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCreateCamOpen(false)}
+                  className="px-4 py-2 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingCam}
+                  className="px-4 py-2 rounded-xl text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white"
+                >
+                  {savingCam ? 'Provisioning...' : 'Add & Pair Camera'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <DevicePairingModal
+        details={pairingDetails}
+        onClose={() => setPairingDetails(null)}
+        onPaired={() => {
+          refetchCameras();
+          refetchStorage();
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteCamTarget)}
+        title="Remove Surveillance Camera"
+        message={`Remove surveillance camera "${deleteCamTarget?.device_name}"? If recordings or logs reference it, it will be deactivated instead.`}
+        confirmLabel="Remove"
+        onConfirm={handleDeleteSurveillanceCamera}
+        onCancel={() => setDeleteCamTarget(null)}
+      />
 
       {/* Evidence Video Modal */}
       <EvidenceVideoModal

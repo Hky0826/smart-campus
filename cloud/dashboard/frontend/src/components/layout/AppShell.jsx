@@ -5,6 +5,7 @@ import {
   BookOpen,
   Calendar,
   CalendarClock,
+  Camera,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -12,6 +13,7 @@ import {
   Cpu,
   GraduationCap,
   Grid3x3,
+  History,
   KeyRound,
   LayoutDashboard,
   LogOut,
@@ -23,6 +25,7 @@ import {
   ScanFace,
   Search,
   Shield,
+  ShieldAlert,
   Sun,
   Users,
   Video,
@@ -50,16 +53,26 @@ const NAV_GROUPS = [
     ],
   },
   {
-    id: 'security',
-    title: 'Physical Security',
+    id: 'access_control',
+    title: 'Access Control',
     items: [
-      { to: '/dashboard/surveillance', label: 'Surveillance', icon: Video, module: 'infra' },
       { to: '/dashboard/devices', label: 'Edge Devices', icon: Cpu, module: 'infra' },
       { to: '/dashboard/rbac-matrix', label: 'RBAC Matrix', icon: Grid3x3, module: 'infra' },
       { to: '/dashboard/mapping', label: 'Campus Map', icon: Map, module: 'mapping' },
       { to: '/dashboard/access-logs', label: 'Access Logs', icon: Activity, module: 'infra' },
       { to: '/dashboard/sessions', label: 'Active Sessions', icon: KeyRound, module: 'infra' },
       { to: '/dashboard/audit-trail', label: 'Audit Trail', icon: ClipboardList, module: 'infra' },
+    ],
+  },
+  {
+    id: 'surveillance',
+    title: 'Surveillance',
+    items: [
+      { to: '/dashboard/surveillance/live', label: 'Live Wall', icon: Video, module: 'infra' },
+      { to: '/dashboard/surveillance/search', label: 'Person Footage Search', icon: Search, module: 'infra' },
+      { to: '/dashboard/surveillance/history', label: 'Camera History', icon: History, module: 'infra' },
+      { to: '/dashboard/surveillance/watchlist', label: 'Watchlist & Alerts', icon: ShieldAlert, module: 'infra' },
+      { to: '/dashboard/surveillance/cameras', label: 'Surveillance Cameras', icon: Camera, module: 'infra' },
     ],
   },
   {
@@ -88,7 +101,7 @@ function readStoredOpenGroups() {
   } catch {
     // ignore storage errors
   }
-  return { identity: true, security: true, knowledge: false };
+  return { identity: true, access_control: true, surveillance: true, knowledge: false };
 }
 
 function readStoredPinned() {

@@ -75,6 +75,7 @@ class DeviceTypeEnum(str, Enum):
     ENTRY_GATE = "ENTRY_GATE"
     CLASSROOM = "CLASSROOM"
     OFFICE = "OFFICE"
+    SURVEILLANCE_CAM = "SURVEILLANCE_CAM"
     OTHER = "OTHER"
 
 class CourseLevelEnum(str, Enum):

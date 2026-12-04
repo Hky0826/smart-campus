@@ -79,7 +79,8 @@ function AuthenticatedRoutes() {
         <Route path="iam/roles" element={<Navigate to="/dashboard/roles" replace />} />
         <Route path="iam/facial-recognition" element={<Navigate to="/dashboard/face-id" replace />} />
 
-        <Route path="surveillance" element={<RoleGuard moduleName="infra"><SurveillancePage /></RoleGuard>} />
+        <Route path="surveillance" element={<Navigate to="/dashboard/surveillance/live" replace />} />
+        <Route path="surveillance/:section" element={<RoleGuard moduleName="infra"><SurveillancePage /></RoleGuard>} />
         <Route path="devices" element={<RoleGuard moduleName="infra"><DevicesPage /></RoleGuard>} />
         <Route path="devices/:deviceId" element={<RoleGuard moduleName="infra"><DeviceDetailPage /></RoleGuard>} />
         <Route path="rbac-matrix" element={<RoleGuard moduleName="infra"><RbacMatrixPage /></RoleGuard>} />

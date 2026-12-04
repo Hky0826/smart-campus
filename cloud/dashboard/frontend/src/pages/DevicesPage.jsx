@@ -40,16 +40,21 @@ export function DevicesPage() {
     staleTime: 60_000,
   });
 
+  const accessControlDevices = useMemo(
+    () => devices.filter((d) => String(d.device_type || '').toUpperCase() !== 'SURVEILLANCE_CAM'),
+    [devices]
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return devices;
-    return devices.filter(
+    if (!q) return accessControlDevices;
+    return accessControlDevices.filter(
       (d) =>
         d.device_name?.toLowerCase().includes(q) ||
         d.device_id?.toLowerCase().includes(q) ||
         d.ip_address?.toLowerCase().includes(q)
     );
-  }, [devices, search]);
+  }, [accessControlDevices, search]);
 
   const handleCreate = async (e) => {
     e.preventDefault();
@@ -368,7 +373,7 @@ export function DevicesPage() {
         <div className="fixed inset-0 z-[85] flex items-center justify-center bg-slate-900/50 p-4" onClick={() => setCreateOpen(false)}>
           <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Provision Edge Device</h3>
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Provision Access Control Device</h3>
               <button type="button" onClick={() => setCreateOpen(false)} className="p-1 text-slate-400"><X className="w-4 h-4" /></button>
             </div>
             <form onSubmit={handleCreate} className="space-y-4">

@@ -286,6 +286,7 @@ def _generate_device_id(db: Session, device_type: schemas.DeviceTypeEnum) -> str
         "KIOSK": "KIOSK",
         "CLASSROOM": "CLASS",
         "OFFICE": "OFFICE",
+        "SURVEILLANCE_CAM": "SURV",
         "OTHER": "EDGE",
     }
     type_name = getattr(device_type, "value", str(device_type))
