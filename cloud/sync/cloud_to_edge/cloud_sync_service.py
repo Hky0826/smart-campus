@@ -208,6 +208,23 @@ class EdgeWebSocketRegistry:
             return False
         websocket, loop = entry
         try:
+            running_loop = None
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+
+            if running_loop is loop:
+                async def _send_safe() -> None:
+                    try:
+                        await websocket.send_json(payload)
+                    except Exception as exc:
+                        logger.warning("Async WebSocket push to %s failed: %s", device_id, exc)
+                        self.unregister(device_id, websocket)
+
+                loop.create_task(_send_safe())
+                return True
+
             future = asyncio.run_coroutine_threadsafe(websocket.send_json(payload), loop)
             future.result(timeout=timeout)
             return True

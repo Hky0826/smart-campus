@@ -197,9 +197,18 @@ class SurveillanceLiveHub:
             }
             targets = list(self._subscribers.get(device_id, set()))
 
+        running_loop = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
         for ws, loop in targets:
             try:
-                asyncio.run_coroutine_threadsafe(ws.send_json(packet), loop)
+                if running_loop is loop:
+                    loop.create_task(ws.send_json(packet))
+                else:
+                    asyncio.run_coroutine_threadsafe(ws.send_json(packet), loop)
             except Exception:
                 pass
 
