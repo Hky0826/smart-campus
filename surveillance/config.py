@@ -240,3 +240,29 @@ class SurveillanceConfig:
     live_stream_jpeg_quality: int = field(
         default_factory=lambda: int(os.getenv("SURVEILLANCE_LIVE_STREAM_JPEG_QUALITY", "70"))
     )
+
+    # Continuous Face Re-Verification (refines confidence & corrects IDs on active tracks)
+    recheck_enabled: bool = field(
+        default_factory=lambda: _bool_env("SURVEILLANCE_RECHECK_ENABLED", True)
+    )
+    recheck_interval_frames: int = field(
+        default_factory=lambda: int(os.getenv("SURVEILLANCE_RECHECK_INTERVAL_FRAMES", "15"))
+    )
+    recheck_interval_seconds: float = field(
+        default_factory=lambda: float(os.getenv("SURVEILLANCE_RECHECK_INTERVAL_SECONDS", "1.0"))
+    )
+    recheck_confidence_mode: str = field(
+        default_factory=lambda: os.getenv("SURVEILLANCE_RECHECK_CONFIDENCE_MODE", "peak").strip().lower()
+    )
+    recheck_allow_identity_switch: bool = field(
+        default_factory=lambda: _bool_env("SURVEILLANCE_RECHECK_ALLOW_SWITCH", True)
+    )
+    recheck_switch_margin: float = field(
+        default_factory=lambda: float(os.getenv("SURVEILLANCE_RECHECK_SWITCH_MARGIN", "0.05"))
+    )
+    recheck_switch_confirmations: int = field(
+        default_factory=lambda: int(os.getenv("SURVEILLANCE_RECHECK_SWITCH_CONFIRMATIONS", "2"))
+    )
+    recheck_stop_above_similarity: float = field(
+        default_factory=lambda: float(os.getenv("SURVEILLANCE_RECHECK_STOP_ABOVE", "0.98"))
+    )

@@ -285,6 +285,52 @@ class SurveillanceUserRepository:
             finally:
                 conn.close()
 
+    def update_unsynced_surveillance_log(
+        self,
+        log_id: int,
+        *,
+        confidence_score: float,
+        matched_template: Optional[str] = None,
+        bbox: Optional[Any] = None,
+        image_path: Optional[str] = None,
+    ) -> bool:
+        """Upgrade an unsynced surveillance log row in-place when re-verification yields a higher-confidence match."""
+        with self.lock:
+            conn = self._connect()
+            try:
+                bbox_json = bbox if isinstance(bbox, str) or bbox is None else json.dumps(bbox)
+                if image_path is not None:
+                    cur = conn.execute(
+                        """
+                        UPDATE device_surveillance_logs
+                        SET confidence_score = ?,
+                            matched_template = COALESCE(?, matched_template),
+                            bbox = COALESCE(?, bbox),
+                            image_path = ?
+                        WHERE log_id = ? AND sync_status = 0
+                        """,
+                        (float(confidence_score), matched_template, bbox_json, image_path, int(log_id)),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE device_surveillance_logs
+                        SET confidence_score = ?,
+                            matched_template = COALESCE(?, matched_template),
+                            bbox = COALESCE(?, bbox)
+                        WHERE log_id = ? AND sync_status = 0
+                        """,
+                        (float(confidence_score), matched_template, bbox_json, int(log_id)),
+                    )
+                conn.commit()
+                return cur.rowcount > 0
+            except Exception:
+                conn.rollback()
+                logger.exception("Failed to upgrade unsynced surveillance log %s", log_id)
+                return False
+            finally:
+                conn.close()
+
     def get_unsynced_surveillance_logs(self) -> List[Dict[str, Any]]:
         """Fetch pending surveillance logs that have not been synced to cloud."""
         with self.lock:

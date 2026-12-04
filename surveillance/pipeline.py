@@ -70,7 +70,16 @@ class SurveillancePipeline:
             track_buffer=self.config.track_buffer,
             match_thresh=self.config.match_thresh,
         )
-        self.identity_manager = identity_manager or IdentityManager()
+        self.identity_manager = identity_manager or IdentityManager(
+            recheck_enabled=self.config.recheck_enabled,
+            recheck_interval_frames=self.config.recheck_interval_frames,
+            recheck_interval_seconds=self.config.recheck_interval_seconds,
+            recheck_confidence_mode=self.config.recheck_confidence_mode,
+            recheck_allow_identity_switch=self.config.recheck_allow_identity_switch,
+            recheck_switch_margin=self.config.recheck_switch_margin,
+            recheck_switch_confirmations=self.config.recheck_switch_confirmations,
+            recheck_stop_above_similarity=self.config.recheck_stop_above_similarity,
+        )
         self.frame_count = 0
         self._cached_templates: Optional[List[FaceTemplate]] = None
         self._cached_db_stamp: Optional[tuple[int, int, int, int]] = None
@@ -177,13 +186,21 @@ class SurveillancePipeline:
             person_bbox = [x1, y1, x2, y2]
 
             identity_rec = self.identity_manager.get_identity(track_id)
-            identity_source = "track" if identity_rec.is_recognized else "recognition"
+            was_recognized = identity_rec.is_recognized
+            identity_source = "track" if was_recognized else "recognition"
             rec_error: Optional[str] = None
+            now_mono = time.monotonic()
 
             face_bbox_out: Optional[List[int]] = None
-            # Requirement 8: Avoid repeatedly running face recognition once identity is assigned
-            if self.identity_manager.should_recognize(track_id):
+            # Run recognition on new tracks AND periodically re-verify recognized tracks
+            if self.identity_manager.should_recognize(track_id, frame_id=self.frame_count, now_mono=now_mono):
                 rec_start = time.perf_counter()
+                if was_recognized:
+                    self.identity_manager.record_recheck_attempt(
+                        track_id,
+                        frame_id=self.frame_count,
+                        now_mono=now_mono,
+                    )
                 person_crop = frame[y1:y2, x1:x2] if (x2 > x1 and y2 > y1) else None
 
                 # Run Face Detection (YuNet) strictly within the person crop; never fall back
@@ -222,7 +239,6 @@ class SurveillancePipeline:
                                     threshold=self.config.recognition_threshold,
                                 )
                                 if match_res.matched and match_res.user_id:
-                                    # Requirement 6: Bind identity persistently to track ID
                                     identity_rec = self.identity_manager.associate_identity(
                                         track_id=track_id,
                                         user_id=match_res.user_id,
@@ -230,25 +246,28 @@ class SurveillancePipeline:
                                         similarity=match_res.similarity,
                                         matched_template=match_res.matched_template,
                                         frame_id=self.frame_count,
+                                        now_mono=now_mono,
                                     )
-                                    identity_source = "recognition"
+                                    identity_source = "recheck" if was_recognized else "recognition"
                                     timestamp = datetime.now(timezone.utc).isoformat()
                                     self._maybe_log_event(frame, person_bbox, identity_rec, timestamp)
-                                    logger.info(
-                                        "Track %s RECOGNIZED: user=%s (%s) confidence=%.4f (threshold=%.2f)",
-                                        track_id,
-                                        match_res.identity,
-                                        match_res.user_id,
-                                        match_res.similarity,
-                                        self.config.recognition_threshold,
-                                    )
+                                    if not was_recognized:
+                                        logger.info(
+                                            "Track %s RECOGNIZED: user=%s (%s) confidence=%.4f (threshold=%.2f)",
+                                            track_id,
+                                            match_res.identity,
+                                            match_res.user_id,
+                                            match_res.similarity,
+                                            self.config.recognition_threshold,
+                                        )
                                 else:
-                                    logger.info(
-                                        "Track %s UNKNOWN: face confidence=%.4f below threshold=%.2f",
-                                        track_id,
-                                        match_res.similarity,
-                                        self.config.recognition_threshold,
-                                    )
+                                    if not was_recognized:
+                                        logger.info(
+                                            "Track %s UNKNOWN: face confidence=%.4f below threshold=%.2f",
+                                            track_id,
+                                            match_res.similarity,
+                                            self.config.recognition_threshold,
+                                        )
                             except Exception:
                                 logger.exception("Face embedding / matching failed for track %s", track_id)
                                 rec_error = "embedding_failed"
@@ -269,6 +288,10 @@ class SurveillancePipeline:
                 "identity": display_identity,
                 "user_id": identity_rec.user_id if status == "recognized" else None,
                 "similarity": float(identity_rec.similarity),
+                "confidence": float(identity_rec.similarity) if status == "recognized" else None,
+                "peak_similarity": float(identity_rec.peak_similarity),
+                "current_similarity": float(identity_rec.current_similarity),
+                "check_count": int(identity_rec.check_count),
                 "matched_template": identity_rec.matched_template if status == "recognized" else None,
                 "status": status,
                 "identity_source": identity_source,
@@ -330,8 +353,26 @@ class SurveillancePipeline:
         identity_rec: TrackIdentity,
         timestamp: str,
     ) -> None:
-        """Logs surveillance recognition event and saves snapshot if configured."""
+        """Logs initial surveillance recognition (or upgrades unsynced log on significant confidence gain)."""
         if identity_rec.event_logged:
+            # Upgrade the pending unsynced SQLite log in-place if re-check improved confidence by >= 0.05
+            if (
+                identity_rec.logged_log_id is not None
+                and identity_rec.similarity >= (identity_rec.logged_similarity + 0.05)
+                and hasattr(self.repository, "update_unsynced_surveillance_log")
+            ):
+                better_img: Optional[str] = None
+                if self.config.snapshot_enabled and cv2 is not None:
+                    better_img = self._save_snapshot(frame, bbox, identity_rec, timestamp)
+                updated = self.repository.update_unsynced_surveillance_log(
+                    identity_rec.logged_log_id,
+                    confidence_score=identity_rec.similarity,
+                    matched_template=identity_rec.matched_template,
+                    bbox=bbox,
+                    image_path=better_img,
+                )
+                if updated:
+                    identity_rec.logged_similarity = identity_rec.similarity
             return
 
         image_path: Optional[str] = None
@@ -339,7 +380,7 @@ class SurveillancePipeline:
             image_path = self._save_snapshot(frame, bbox, identity_rec, timestamp)
 
         try:
-            self.repository.log_surveillance_event(
+            log_id = self.repository.log_surveillance_event(
                 user_id=identity_rec.user_id,
                 recognition_status="RECOGNIZED",
                 confidence_score=identity_rec.similarity,
@@ -350,6 +391,8 @@ class SurveillancePipeline:
                 timestamp=timestamp,
             )
             identity_rec.event_logged = True
+            identity_rec.logged_log_id = log_id
+            identity_rec.logged_similarity = identity_rec.similarity
         except Exception:
             logger.exception("Failed to log surveillance recognition event")
 
@@ -608,16 +651,23 @@ def main() -> None:
                     )
                     if ok_jpg:
                         import base64 as _b64
-                        on_screen = [
-                            {
-                                "track_id": d.get("track_id"),
-                                "user_id": d.get("user_id"),
-                                "recognition_status": "RECOGNIZED" if d.get("user_id") is not None else "UNKNOWN",
-                                "confidence": round(float(d.get("confidence")), 3) if d.get("confidence") is not None else None,
-                                "bbox": d.get("bbox"),
-                            }
-                            for d in detections
-                        ]
+                        on_screen = []
+                        for d in detections:
+                            uid_raw = d.get("user_id")
+                            try:
+                                uid_val = int(uid_raw) if uid_raw is not None and str(uid_raw).strip() != "" else None
+                            except (TypeError, ValueError):
+                                uid_val = None
+                            conf_raw = d.get("similarity") if d.get("similarity") is not None else d.get("confidence")
+                            on_screen.append(
+                                {
+                                    "track_id": d.get("track_id"),
+                                    "user_id": uid_val,
+                                    "recognition_status": "RECOGNIZED" if uid_val is not None else "UNKNOWN",
+                                    "confidence": round(float(conf_raw), 3) if conf_raw is not None else None,
+                                    "bbox": d.get("bbox"),
+                                }
+                            )
                         ws_client.send_live_frame(
                             {
                                 "type": "live_frame",
