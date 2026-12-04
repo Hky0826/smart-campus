@@ -142,6 +142,29 @@ class SurveillanceUserRepository:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS device_surveillance_clips (
+                        clip_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        sync_key TEXT UNIQUE NOT NULL,
+                        start_time TEXT NOT NULL,
+                        end_time TEXT NOT NULL,
+                        duration_seconds REAL NOT NULL DEFAULT 0,
+                        file_path TEXT NOT NULL,
+                        thumbnail_path TEXT,
+                        file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                        fps REAL NOT NULL DEFAULT 10.0,
+                        resolution TEXT,
+                        person_count INTEGER NOT NULL DEFAULT 0,
+                        recognized_count INTEGER NOT NULL DEFAULT 0,
+                        has_unknown INTEGER NOT NULL DEFAULT 0,
+                        trigger_type TEXT NOT NULL DEFAULT 'CONTINUOUS',
+                        appearances_json TEXT NOT NULL DEFAULT '[]',
+                        sync_status INTEGER NOT NULL DEFAULT 0,
+                        synced_at TEXT
+                    )
+                    """
+                )
                 conn.commit()
                 logger.info("Initialized surveillance database schema at %s", self.db_path)
             except Exception:
@@ -407,6 +430,75 @@ class SurveillanceUserRepository:
             try:
                 rows = conn.execute("SELECT user_id FROM device_users").fetchall()
                 return [int(row[0]) for row in rows]
+            finally:
+                conn.close()
+
+    def enqueue_clip(self, clip: Any) -> None:
+        """Queue a finalized MP4 clip for store-and-forward cloud upload."""
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO device_surveillance_clips (
+                        sync_key, start_time, end_time, duration_seconds,
+                        file_path, thumbnail_path, file_size_bytes, fps,
+                        resolution, person_count, recognized_count, has_unknown,
+                        trigger_type, appearances_json, sync_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        clip.sync_key,
+                        clip.start_time,
+                        clip.end_time,
+                        float(clip.duration_seconds),
+                        clip.file_path,
+                        clip.thumbnail_path,
+                        int(clip.file_size_bytes),
+                        float(clip.fps),
+                        clip.resolution,
+                        int(clip.person_count),
+                        int(clip.recognized_count),
+                        1 if clip.has_unknown else 0,
+                        clip.trigger_type,
+                        json.dumps(clip.appearances or []),
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                logger.exception("Failed to enqueue surveillance clip")
+            finally:
+                conn.close()
+
+    def get_pending_clips(self, limit: int = 3) -> List[Dict[str, Any]]:
+        with self.lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM device_surveillance_clips
+                    WHERE sync_status = 0
+                    ORDER BY clip_id ASC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def mark_clip_synced(self, sync_key: str) -> None:
+        from datetime import datetime, timezone
+
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE device_surveillance_clips SET sync_status = 1, synced_at = ? WHERE sync_key = ?",
+                    (datetime.now(timezone.utc).replace(tzinfo=None).isoformat(), sync_key),
+                )
+                conn.commit()
             finally:
                 conn.close()
 

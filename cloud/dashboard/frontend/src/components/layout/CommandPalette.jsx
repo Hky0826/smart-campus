@@ -17,6 +17,7 @@ import {
   Upload,
   User,
   Users,
+  Video,
   X,
 } from 'lucide-react';
 import { cloudApi } from '../../lib/cloudApi';
@@ -27,6 +28,7 @@ const NAV_COMMANDS = [
   { label: 'Users Directory', path: '/dashboard/users', module: 'iam', icon: Users, group: 'Pages' },
   { label: 'Face ID Enrollment', path: '/dashboard/face-id', module: 'iam', icon: ScanFace, group: 'Pages' },
   { label: 'Access Roles', path: '/dashboard/roles', module: 'iam', icon: Shield, group: 'Pages' },
+  { label: 'Surveillance Operations Center', path: '/dashboard/surveillance', module: 'infra', icon: Video, group: 'Pages' },
   { label: 'Edge Devices', path: '/dashboard/devices', module: 'infra', icon: Cpu, group: 'Pages' },
   { label: 'Visual RBAC Matrix', path: '/dashboard/rbac-matrix', module: 'infra', icon: Grid3x3, group: 'Pages' },
   { label: 'Access Logs', path: '/dashboard/access-logs', module: 'infra', icon: Activity, group: 'Pages' },

@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, FileResponse, PlainTextResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 
-from app.routers import auth, iam, rag, infrastructure, academics, references, embeddings, self_enroll
+from app.routers import auth, iam, rag, infrastructure, academics, references, embeddings, self_enroll, surveillance
 from app.routers.edge_auth import router as edge_auth_router
 from sync.cloud_to_edge import cloud_sync_service as downstream_sync
 from sync.edge_to_cloud import cloud_sync_service as upstream_sync
@@ -134,6 +134,7 @@ app.include_router(self_enroll.router, prefix="/api")
 app.include_router(embeddings.router, prefix="/api")
 app.include_router(rag.router, prefix="/api")
 app.include_router(infrastructure.router, prefix="/api")
+app.include_router(surveillance.router, prefix="/api")
 app.include_router(academics.router, prefix="/api")
 app.include_router(references.router, prefix="/api")
 app.include_router(downstream_sync.router, prefix="/api")

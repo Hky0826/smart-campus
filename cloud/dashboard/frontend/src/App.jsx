@@ -13,6 +13,7 @@ import { UserDetailPage } from './pages/UserDetailPage';
 import { FaceIdPage } from './pages/FaceIdPage';
 import { RolesPage } from './pages/RolesPage';
 import { DevicesPage } from './pages/DevicesPage';
+import { SurveillancePage } from './pages/SurveillancePage';
 import { DeviceDetailPage } from './pages/DeviceDetailPage';
 import { RbacMatrixPage } from './pages/RbacMatrixPage';
 import { AccessLogsPage } from './pages/AccessLogsPage';
@@ -78,6 +79,7 @@ function AuthenticatedRoutes() {
         <Route path="iam/roles" element={<Navigate to="/dashboard/roles" replace />} />
         <Route path="iam/facial-recognition" element={<Navigate to="/dashboard/face-id" replace />} />
 
+        <Route path="surveillance" element={<RoleGuard moduleName="infra"><SurveillancePage /></RoleGuard>} />
         <Route path="devices" element={<RoleGuard moduleName="infra"><DevicesPage /></RoleGuard>} />
         <Route path="devices/:deviceId" element={<RoleGuard moduleName="infra"><DeviceDetailPage /></RoleGuard>} />
         <Route path="rbac-matrix" element={<RoleGuard moduleName="infra"><RbacMatrixPage /></RoleGuard>} />

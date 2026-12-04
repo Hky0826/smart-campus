@@ -533,3 +533,187 @@ def ingest_edge_security_event(
         "alert_id": alert.alert_id if alert else None,
         "deduplicated": alert is None,
     }
+
+
+class EdgeClipAppearancePayload(BaseModel):
+    track_id: Optional[int] = None
+    user_id: Optional[int] = None
+    recognition_status: str = "UNKNOWN"
+    first_seen_offset_sec: float = 0.0
+    last_seen_offset_sec: float = 0.0
+    max_confidence: Optional[float] = None
+    bbox_sample: Optional[List[float]] = None
+
+
+class EdgeSurveillanceClipUploadRequest(BaseModel):
+    sync_key: str = Field(..., min_length=6, max_length=64)
+    device_id: str = Field(..., min_length=1, max_length=100)
+    start_time: str
+    end_time: str
+    duration_seconds: float = 0.0
+    fps: float = 10.0
+    resolution: Optional[str] = None
+    person_count: int = 0
+    recognized_count: int = 0
+    has_unknown: bool = False
+    trigger_type: str = "CONTINUOUS"
+    appearances: List[EdgeClipAppearancePayload] = Field(default_factory=list)
+    video_b64: str
+    video_filename: Optional[str] = None
+    thumbnail_b64: Optional[str] = None
+
+
+@router.post("/surveillance-clips")
+def ingest_surveillance_clip(
+    payload: EdgeSurveillanceClipUploadRequest,
+    device: Device = Depends(require_signed_device_request),
+    db: Session = Depends(get_db),
+):
+    """Ingest a recorded MP4 surveillance footage segment and its per-person appearance index."""
+    from app.core.config import settings as app_settings
+    from app.core.private_storage import private_path
+    from app.models.models import SurveillanceClip, SurveillanceClipAppearance, SurveillanceWatchlist
+
+    bind_device_id(payload.device_id, device)
+    existing = db.query(SurveillanceClip).filter_by(sync_key=payload.sync_key).first()
+    if existing:
+        return {"status": "duplicate", "clip_id": existing.clip_id, "sync_key": existing.sync_key}
+
+    try:
+        video_bytes = base64.b64decode(payload.video_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Invalid base64 video payload") from exc
+    if not video_bytes or len(video_bytes) > app_settings.MAX_SURVEILLANCE_CLIP_BYTES:
+        raise HTTPException(status_code=413, detail="Video clip exceeds maximum allowed size")
+
+    def _parse_iso(val: str) -> datetime.datetime:
+        cleaned = str(val or "").strip().replace("Z", "")
+        try:
+            dt_val = datetime.datetime.fromisoformat(cleaned)
+            return dt_val.replace(tzinfo=None)
+        except ValueError:
+            return datetime.datetime.utcnow()
+
+    start_dt = _parse_iso(payload.start_time)
+    end_dt = _parse_iso(payload.end_time)
+    if end_dt < start_dt:
+        end_dt = start_dt
+
+    safe_dev = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in device.device_id)[:64]
+    day_str = start_dt.strftime("%Y-%m-%d")
+    rel_video = f"{safe_dev}/{day_str}/{payload.sync_key}.mp4"
+    video_abs = private_path("surveillance_clips", rel_video)
+    video_abs.parent.mkdir(parents=True, exist_ok=True)
+    video_abs.write_bytes(video_bytes)
+
+    rel_thumb: Optional[str] = None
+    if payload.thumbnail_b64:
+        try:
+            thumb_bytes = base64.b64decode(payload.thumbnail_b64, validate=True)
+            if thumb_bytes and len(thumb_bytes) <= 5 * 1024 * 1024:
+                rel_thumb = f"{safe_dev}/{day_str}/{payload.sync_key}.jpg"
+                thumb_abs = private_path("surveillance_clips", rel_thumb)
+                thumb_abs.write_bytes(thumb_bytes)
+        except Exception:
+            rel_thumb = None
+
+    trigger = str(payload.trigger_type or "CONTINUOUS").strip().upper()
+    if trigger not in {"CONTINUOUS", "MOTION_PERSON", "WATCHLIST", "MANUAL"}:
+        trigger = "CONTINUOUS"
+
+    # Cross-check recognized users against active SurveillanceWatchlist and deactivated users
+    recognized_uids = {int(a.user_id) for a in payload.appearances if a.user_id is not None}
+    valid_uids: set[int] = set()
+    deactivated_uids: set[int] = set()
+    watchlist_hits: List[Tuple[int, str, str]] = []
+    if recognized_uids:
+        user_rows = db.query(User.user_id, User.is_active, User.given_name, User.family_name).filter(
+            User.user_id.in_(recognized_uids)
+        ).all()
+        user_names = {}
+        for uid, is_act, gname, fname in user_rows:
+            valid_uids.add(int(uid))
+            user_names[int(uid)] = f"{gname} {fname}".strip()
+            if not is_act:
+                deactivated_uids.add(int(uid))
+
+        wl_rows = (
+            db.query(SurveillanceWatchlist)
+            .filter(
+                SurveillanceWatchlist.user_id.in_(valid_uids),
+                SurveillanceWatchlist.is_active.is_(True),
+            )
+            .all()
+        )
+        now_utc = datetime.datetime.utcnow()
+        for wl in wl_rows:
+            if wl.expires_at and wl.expires_at < now_utc:
+                continue
+            watchlist_hits.append((int(wl.user_id), wl.severity, wl.reason))
+
+    has_watchlist = bool(watchlist_hits or deactivated_uids)
+    retention_days = max(1, int(app_settings.SURVEILLANCE_RETENTION_DAYS))
+    clip = SurveillanceClip(
+        sync_key=payload.sync_key,
+        device_id=device.device_id,
+        start_time=start_dt,
+        end_time=end_dt,
+        duration_seconds=max(0.0, float(payload.duration_seconds)),
+        file_path=rel_video,
+        thumbnail_path=rel_thumb,
+        file_size_bytes=len(video_bytes),
+        fps=max(1.0, float(payload.fps or 10.0)),
+        resolution=(payload.resolution or "")[:32] or None,
+        person_count=max(int(payload.person_count or 0), len(payload.appearances)),
+        recognized_count=sum(1 for a in payload.appearances if a.user_id is not None and int(a.user_id) in valid_uids),
+        has_unknown=bool(payload.has_unknown or any(a.user_id is None for a in payload.appearances)),
+        has_watchlist_hit=has_watchlist,
+        trigger_type="WATCHLIST" if has_watchlist else trigger,
+        is_bookmarked=False,
+        retention_expires_at=start_dt + datetime.timedelta(days=retention_days),
+    )
+    db.add(clip)
+    db.flush()
+
+    for app_item in payload.appearances:
+        uid_val = int(app_item.user_id) if (app_item.user_id is not None and int(app_item.user_id) in valid_uids) else None
+        status_val = "RECOGNIZED" if uid_val is not None else "UNKNOWN"
+        db.add(
+            SurveillanceClipAppearance(
+                clip_id=clip.clip_id,
+                user_id=uid_val,
+                track_id=app_item.track_id,
+                recognition_status=status_val,
+                first_seen_offset_sec=max(0.0, float(app_item.first_seen_offset_sec or 0.0)),
+                last_seen_offset_sec=max(0.0, float(app_item.last_seen_offset_sec or 0.0)),
+                max_confidence=app_item.max_confidence,
+                bbox_sample=app_item.bbox_sample,
+            )
+        )
+
+    db.commit()
+
+    if watchlist_hits:
+        try:
+            from app.services.security_alerts import security_alert_manager
+            device_name = device.device_name or device.device_id
+            for uid, sev, reason in watchlist_hits:
+                security_alert_manager.emit(
+                    event_type="WATCHLIST_SIGHTING",
+                    severity=sev,
+                    title=f"Watchlist Sighting on {device_name}",
+                    message=f"Watchlisted user #{uid} spotted on {device_name} (Clip #{clip.clip_id}): {reason}",
+                    device_id=device.device_id,
+                    device_name=device_name,
+                    user_id=uid,
+                    metadata={"clip_id": clip.clip_id, "reason": reason},
+                )
+        except Exception:
+            logger.debug("Watchlist clip alert emission skipped", exc_info=True)
+
+    return {
+        "status": "stored",
+        "clip_id": clip.clip_id,
+        "sync_key": clip.sync_key,
+        "has_watchlist_hit": clip.has_watchlist_hit,
+    }

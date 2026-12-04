@@ -307,6 +307,18 @@ def push_device_command_to_edge(
     )
 
 
+def push_stream_control_to_edge(
+    device_id: str,
+    action: str,
+    params: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Push a live stream control or recording command (start_stream, stop_stream, manual_record, take_snapshot)."""
+    payload: Dict[str, Any] = {"type": str(action).strip()}
+    if params:
+        payload.update(params)
+    return _WS_REGISTRY.send_json_sync(device_id, payload)
+
+
 def _authenticate_device_websocket(websocket: WebSocket, db: Session) -> Optional[Device]:
     device_id = websocket.headers.get(DEVICE_ID_HEADER)
     timestamp = websocket.headers.get(TIMESTAMP_HEADER)
@@ -845,6 +857,12 @@ async def edge_control_websocket(websocket: WebSocket):
                     "type": "pong",
                     "server_utc_time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 })
+            elif msg.get("type") == "live_frame":
+                try:
+                    from app.services.surveillance_hub import surveillance_live_hub
+                    surveillance_live_hub.publish_frame(device_id, msg)
+                except Exception:
+                    logger.debug("Live frame publish skipped for %s", device_id, exc_info=True)
     except WebSocketDisconnect:
         logger.info("Edge WebSocket disconnected for device %s", device_id)
     except Exception as exc:

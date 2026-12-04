@@ -476,7 +476,72 @@ class UpstreamSyncClient:
                     self.replay_pending_surveillance_logs()
                 except Exception:
                     logger.exception("Error in surveillance log replay queue")
+                try:
+                    self.replay_pending_clips()
+                except Exception:
+                    logger.exception("Error in surveillance clip replay queue")
             self._stop_event.wait(self.log_push_interval)
+
+    def replay_pending_clips(self) -> None:
+        if not hasattr(self.repository, "get_pending_clips"):
+            return
+        pending_clips = self.repository.get_pending_clips(limit=2)
+        if not pending_clips:
+            return
+        url = f"{self.cloud_url}/api/sync/upstream/surveillance-clips"
+        for clip in pending_clips:
+            mp4_path = Path(clip["file_path"]).expanduser()
+            if not mp4_path.exists() or not mp4_path.is_file():
+                self.repository.mark_clip_synced(clip["sync_key"])
+                continue
+            try:
+                video_b64 = base64.b64encode(mp4_path.read_bytes()).decode("ascii")
+            except OSError:
+                continue
+            thumb_b64, _ = self._read_image_payload(clip.get("thumbnail_path"))
+            try:
+                appearances = json.loads(clip.get("appearances_json") or "[]")
+            except Exception:
+                appearances = []
+            payload = {
+                "sync_key": clip["sync_key"],
+                "device_id": self.device_id,
+                "start_time": clip["start_time"],
+                "end_time": clip["end_time"],
+                "duration_seconds": float(clip.get("duration_seconds") or 0.0),
+                "fps": float(clip.get("fps") or 10.0),
+                "resolution": clip.get("resolution") or "",
+                "person_count": int(clip.get("person_count") or 0),
+                "recognized_count": int(clip.get("recognized_count") or 0),
+                "has_unknown": bool(clip.get("has_unknown")),
+                "trigger_type": clip.get("trigger_type") or "CONTINUOUS",
+                "appearances": appearances,
+                "video_b64": video_b64,
+                "video_filename": mp4_path.name,
+                "thumbnail_b64": thumb_b64,
+            }
+            try:
+                resp = _signed_request(
+                    method="POST",
+                    url=url,
+                    device_id=self.device_id,
+                    device_secret=self.device_secret,
+                    payload=payload,
+                    timeout=90.0,
+                )
+                if resp.status_code == 200:
+                    self.repository.mark_clip_synced(clip["sync_key"])
+                    try:
+                        mp4_path.unlink(missing_ok=True)
+                        if clip.get("thumbnail_path"):
+                            Path(clip["thumbnail_path"]).expanduser().unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    logger.info("Uploaded surveillance clip %s to cloud", clip["sync_key"])
+                else:
+                    logger.error("Cloud returned surveillance clip upload HTTP %s", resp.status_code)
+            except Exception:
+                logger.exception("Failed uploading surveillance clip %s", clip["sync_key"])
 
     def replay_pending_surveillance_logs(self) -> None:
         pending_logs = self.repository.get_unsynced_surveillance_logs()
@@ -584,17 +649,44 @@ def create_surveillance_app(
 
 
 class SurveillanceWebSocketClient:
-    """Outbound WebSocket control channel for NAT-friendly push to headless surveillance cameras."""
+    """Outbound WebSocket control + on-demand live-stream relay channel for surveillance cameras."""
 
-    def __init__(self, *, cloud_url: str, device_id: str, device_secret: str, on_trigger_sync, on_rotate_secret=None) -> None:
+    def __init__(
+        self,
+        *,
+        cloud_url: str,
+        device_id: str,
+        device_secret: str,
+        on_trigger_sync,
+        on_rotate_secret=None,
+        on_surveillance_action=None,
+    ) -> None:
         self.cloud_url = cloud_url.rstrip("/")
         self.device_id = device_id
         self.device_secret = device_secret
         self._on_trigger_sync = on_trigger_sync
         self._on_rotate_secret = on_rotate_secret
+        self._on_surveillance_action = on_surveillance_action
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._ws_lock = threading.Lock()
+        self._active_ws: Any = None
         self.connected = False
+        self.streaming_active = False
+        self.stream_fps: float = 5.0
+        self.stream_width: int = 640
+
+    def send_live_frame(self, payload: Dict[str, Any]) -> bool:
+        """Push a live JPEG frame + on-screen detections payload over the active WebSocket."""
+        with self._ws_lock:
+            ws = self._active_ws
+            if ws is None or not self.connected:
+                return False
+            try:
+                ws.send(json.dumps(payload))
+                return True
+            except Exception:
+                return False
 
     def start(self) -> None:
         if not self.device_secret or not self.cloud_url or not self.device_id:
@@ -631,6 +723,8 @@ class SurveillanceWebSocketClient:
                     "X-Device-Signature": _sign_request(self.device_secret, "GET", parsed.path or "/", parsed.query, ts, nonce, b""),
                 }
                 with ws_connect(ws_url, additional_headers=headers, open_timeout=8, ping_interval=20, ping_timeout=10) as ws:
+                    with self._ws_lock:
+                        self._active_ws = ws
                     self.connected = True
                     backoff = 1.0
                     logger.info("Surveillance WebSocket control channel connected to %s", ws_url)
@@ -638,7 +732,8 @@ class SurveillanceWebSocketClient:
                         try:
                             raw = ws.recv(timeout=25)
                         except TimeoutError:
-                            ws.send(json.dumps({"type": "ping"}))
+                            with self._ws_lock:
+                                ws.send(json.dumps({"type": "ping"}))
                             continue
                         if isinstance(raw, bytes):
                             raw = raw.decode("utf-8", errors="ignore")
@@ -648,17 +743,33 @@ class SurveillanceWebSocketClient:
                             msg = json.loads(raw)
                         except Exception:
                             continue
-                        if msg.get("type") in {"trigger_sync", "deactivate"}:
+                        msg_type = msg.get("type")
+                        if msg_type in {"trigger_sync", "deactivate"}:
                             threading.Thread(target=self._on_trigger_sync, daemon=True).start()
-                        elif msg.get("type") == "rotate_secret" and msg.get("device_secret") and callable(self._on_rotate_secret):
+                        elif msg_type == "rotate_secret" and msg.get("device_secret") and callable(self._on_rotate_secret):
                             new_secret = str(msg["device_secret"]).strip()
                             if len(new_secret) >= 32:
                                 self._on_rotate_secret(new_secret)
                                 self.device_secret = new_secret
+                        elif msg_type == "start_stream":
+                            self.streaming_active = True
+                            self.stream_fps = max(1.0, min(15.0, float(msg.get("fps") or 5.0)))
+                            self.stream_width = max(320, min(1280, int(msg.get("width") or 640)))
+                        elif msg_type == "stop_stream":
+                            self.streaming_active = False
+                        elif msg_type in {"manual_record", "take_snapshot"} and callable(self._on_surveillance_action):
+                            threading.Thread(
+                                target=self._on_surveillance_action,
+                                args=(msg_type, msg),
+                                daemon=True,
+                            ).start()
             except Exception:
                 pass
             finally:
+                with self._ws_lock:
+                    self._active_ws = None
                 self.connected = False
+                self.streaming_active = False
             self._stop_event.wait(backoff)
             backoff = min(backoff * 2.0, 30.0)
 

@@ -521,6 +521,27 @@ def main() -> None:
     sync_engine = SurveillanceSyncEngine.from_config(config, pipeline.repository)
     sync_engine.start()
 
+    recorder = None
+    if config.clip_recording_enabled:
+        from .recorder import SurveillanceClipRecorder
+
+        recorder = SurveillanceClipRecorder(
+            config.clip_dir,
+            mode=config.clip_recording_mode,
+            segment_seconds=config.clip_segment_seconds,
+            pre_roll_seconds=config.clip_pre_roll_seconds,
+            post_roll_seconds=config.clip_post_roll_seconds,
+            target_fps=config.clip_fps,
+            on_clip_finalized=pipeline.repository.enqueue_clip,
+        )
+
+    def _handle_surveillance_action(action: str, msg: Dict[str, Any]) -> None:
+        if action == "manual_record" and recorder is not None:
+            recorder.trigger_manual_recording(int(msg.get("duration_seconds") or 30))
+
+    if sync_engine.ws_client is not None:
+        sync_engine.ws_client._on_surveillance_action = _handle_surveillance_action
+
     worker = _AsyncInferenceWorker(pipeline) if args.display else None
     if worker is not None:
         worker.start()
@@ -529,6 +550,7 @@ def main() -> None:
     cam_fps = 0.0
     last_t = time.perf_counter()
     last_qr_check = 0.0
+    last_live_push = 0.0
     try:
         while True:
             ok, frame = camera.read_latest()
@@ -561,8 +583,55 @@ def main() -> None:
                 if not show_pipeline_result(args.window_name, frame, result, mirror=args.mirror, hud_text=hud):
                     break
             else:
-                pipeline.process_frame(frame)
+                result = pipeline.process_frame(frame)
+
+            detections = result.get("results") or []
+            if recorder is not None:
+                recorder.process_frame(frame, detections)
+
+            ws_client = sync_engine.ws_client
+            if ws_client is not None and ws_client.connected and ws_client.streaming_active and cv2 is not None:
+                min_interval = 1.0 / max(1.0, min(config.live_stream_max_fps, ws_client.stream_fps))
+                if (now - last_live_push) >= min_interval:
+                    last_live_push = now
+                    fh, fw = frame.shape[:2]
+                    target_w = min(fw, ws_client.stream_width)
+                    send_frame = (
+                        cv2.resize(frame, (target_w, max(1, int(fh * (target_w / max(1, fw))))))
+                        if target_w < fw
+                        else frame
+                    )
+                    ok_jpg, buf = cv2.imencode(
+                        ".jpg",
+                        send_frame,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), int(config.live_stream_jpeg_quality)],
+                    )
+                    if ok_jpg:
+                        import base64 as _b64
+                        on_screen = [
+                            {
+                                "track_id": d.get("track_id"),
+                                "user_id": d.get("user_id"),
+                                "recognition_status": "RECOGNIZED" if d.get("user_id") is not None else "UNKNOWN",
+                                "confidence": round(float(d.get("confidence")), 3) if d.get("confidence") is not None else None,
+                                "bbox": d.get("bbox"),
+                            }
+                            for d in detections
+                        ]
+                        ws_client.send_live_frame(
+                            {
+                                "type": "live_frame",
+                                "jpeg_b64": _b64.b64encode(buf.tobytes()).decode("ascii"),
+                                "on_screen": on_screen,
+                                "person_count": len(on_screen),
+                                "fps": round(cam_fps, 1),
+                                "resolution": f"{fw}x{fh}",
+                                "timestamp": datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z",
+                            }
+                        )
     finally:
+        if recorder is not None:
+            recorder.flush()
         if worker is not None:
             worker.stop()
         sync_engine.stop()

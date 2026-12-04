@@ -25,6 +25,7 @@ import {
   Shield,
   Sun,
   Users,
+  Video,
   Volume2,
 } from 'lucide-react';
 import { useAuthSession } from '../../providers/AuthProvider';
@@ -52,6 +53,7 @@ const NAV_GROUPS = [
     id: 'security',
     title: 'Physical Security',
     items: [
+      { to: '/dashboard/surveillance', label: 'Surveillance', icon: Video, module: 'infra' },
       { to: '/dashboard/devices', label: 'Edge Devices', icon: Cpu, module: 'infra' },
       { to: '/dashboard/rbac-matrix', label: 'RBAC Matrix', icon: Grid3x3, module: 'infra' },
       { to: '/dashboard/mapping', label: 'Campus Map', icon: Map, module: 'mapping' },

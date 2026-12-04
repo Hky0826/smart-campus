@@ -96,6 +96,11 @@ export const cloudApi = {
       method: 'PUT',
       body: body instanceof FormData ? body : JSON.stringify(body ?? {}),
     }),
+  patch: (url, body) =>
+    cloudFetch(url, {
+      method: 'PATCH',
+      body: body instanceof FormData ? body : JSON.stringify(body ?? {}),
+    }),
   delete: (url) => cloudFetch(url, { method: 'DELETE' }),
 };
 

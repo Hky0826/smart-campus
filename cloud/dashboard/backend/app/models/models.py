@@ -1,7 +1,7 @@
 import datetime
 import json
 from typing import Optional, List
-from sqlalchemy import Column, Integer, String, Text, DateTime, Date, Time, ForeignKey, Enum, Boolean, JSON, Float, UniqueConstraint, LargeBinary, Index
+from sqlalchemy import BigInteger, Column, Integer, String, Text, DateTime, Date, Time, ForeignKey, Enum, Boolean, JSON, Float, UniqueConstraint, LargeBinary, Index
 from sqlalchemy.types import UserDefinedType
 from sqlalchemy.orm import relationship, synonym
 from app.core.database import Base
@@ -526,7 +526,7 @@ class Device(Base):
     device_id = Column(String(100), primary_key=True)
     device_name = Column(String(100), nullable=False)
     node_id = Column(Integer, ForeignKey("nodes.node_id"), nullable=False)
-    device_type = Column(Enum("KIOSK", "ENTRY_GATE", "CLASSROOM", "OFFICE", "OTHER"), nullable=False)
+    device_type = Column(Enum("KIOSK", "ENTRY_GATE", "CLASSROOM", "OFFICE", "SURVEILLANCE_CAM", "OTHER"), nullable=False)
     ip_address = Column(String(45), nullable=True)
     callback_url = Column(String(500), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
@@ -756,6 +756,92 @@ class SurveillanceLog(Base):
     
     user = relationship("User")
     device = relationship("Device")
+
+
+class SurveillanceClip(Base):
+    """Recorded video footage segment uploaded by an edge surveillance or gate camera."""
+
+    __tablename__ = "surveillance_clips"
+
+    clip_id = Column(Integer, primary_key=True, autoincrement=True)
+    sync_key = Column(String(64), unique=True, nullable=False)
+    device_id = Column(String(100), ForeignKey("devices.device_id", ondelete="RESTRICT"), nullable=False, index=True)
+    start_time = Column(DateTime, nullable=False, index=True)
+    end_time = Column(DateTime, nullable=False, index=True)
+    duration_seconds = Column(Float, default=0.0, nullable=False)
+    file_path = Column(String(500), nullable=False)
+    thumbnail_path = Column(String(500), nullable=True)
+    file_size_bytes = Column(BigInteger, default=0, nullable=False)
+    fps = Column(Float, default=10.0, nullable=False)
+    resolution = Column(String(32), nullable=True)
+    person_count = Column(Integer, default=0, nullable=False)
+    recognized_count = Column(Integer, default=0, nullable=False)
+    has_unknown = Column(Boolean, default=False, nullable=False)
+    has_watchlist_hit = Column(Boolean, default=False, nullable=False)
+    trigger_type = Column(
+        Enum("CONTINUOUS", "MOTION_PERSON", "WATCHLIST", "MANUAL"),
+        default="CONTINUOUS",
+        nullable=False,
+    )
+    is_bookmarked = Column(Boolean, default=False, nullable=False, index=True)
+    bookmark_note = Column(Text, nullable=True)
+    bookmarked_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True)
+    retention_expires_at = Column(DateTime, nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+    device = relationship("Device")
+    bookmarker = relationship("User", foreign_keys=[bookmarked_by])
+    appearances = relationship(
+        "SurveillanceClipAppearance",
+        back_populates="clip",
+        cascade="all, delete-orphan",
+    )
+
+    __table_args__ = (
+        Index("ix_surveillance_clips_device_start", "device_id", "start_time"),
+        Index("ix_surveillance_clips_time_window", "start_time", "end_time"),
+    )
+
+
+class SurveillanceClipAppearance(Base):
+    """Per-person appearance index inside a SurveillanceClip for instant user footage search & auto-seek."""
+
+    __tablename__ = "surveillance_clip_appearances"
+
+    appearance_id = Column(Integer, primary_key=True, autoincrement=True)
+    clip_id = Column(Integer, ForeignKey("surveillance_clips.clip_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True, index=True)
+    track_id = Column(Integer, nullable=True)
+    recognition_status = Column(Enum("RECOGNIZED", "UNKNOWN"), nullable=False)
+    first_seen_offset_sec = Column(Float, default=0.0, nullable=False)
+    last_seen_offset_sec = Column(Float, default=0.0, nullable=False)
+    max_confidence = Column(Float, nullable=True)
+    bbox_sample = Column(JSON, nullable=True)
+
+    clip = relationship("SurveillanceClip", back_populates="appearances")
+    user = relationship("User")
+
+    __table_args__ = (
+        Index("ix_surveillance_appearances_user_clip", "user_id", "clip_id"),
+    )
+
+
+class SurveillanceWatchlist(Base):
+    """Explicitly flagged individuals who trigger real-time surveillance sighting alerts."""
+
+    __tablename__ = "surveillance_watchlist"
+
+    watchlist_id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), unique=True, nullable=False)
+    reason = Column(Text, nullable=False)
+    severity = Column(Enum("MEDIUM", "HIGH", "CRITICAL"), default="HIGH", nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False, index=True)
+    added_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    expires_at = Column(DateTime, nullable=True)
+
+    user = relationship("User", foreign_keys=[user_id])
+    creator = relationship("User", foreign_keys=[added_by])
 
 # ==========================================
 # Category 4: Academic & Scheduling Operations

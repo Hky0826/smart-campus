@@ -45,6 +45,8 @@ class Settings:
     MAPPING_JWT_SECRET: str = os.getenv("MAPPING_JWT_SECRET", "")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "120"))
     SESSION_EXTEND_GRACE_MINUTES: int = int(os.getenv("SESSION_EXTEND_GRACE_MINUTES", "720"))
+    SURVEILLANCE_RETENTION_DAYS: int = int(os.getenv("SURVEILLANCE_RETENTION_DAYS", "90"))
+    MAX_SURVEILLANCE_CLIP_BYTES: int = int(os.getenv("MAX_SURVEILLANCE_CLIP_BYTES", str(100 * 1024 * 1024)))
     EDGE_ACCESS_PAD_THRESHOLD: float = float(os.getenv("EDGE_ACCESS_PAD_THRESHOLD", "0.75"))
     APP_ENV: str = os.getenv("APP_ENV", "development").lower()
     DASHBOARD_ORIGINS: tuple[str, ...] = tuple(

@@ -209,3 +209,34 @@ class SurveillanceConfig:
         default_factory=lambda: int(os.getenv("SURVEILLANCE_SYNC_LOG_PUSH_INTERVAL_SECONDS", "60"))
     )
     setup_marker_path: Path = field(default_factory=lambda: SETUP_MARKER_PATH.expanduser())
+
+    # Video Footage Recording (Continuous rolling segments by default) & Live Stream Relay
+    clip_recording_enabled: bool = field(
+        default_factory=lambda: _bool_env("SURVEILLANCE_CLIP_RECORDING_ENABLED", True)
+    )
+    clip_recording_mode: str = field(
+        default_factory=lambda: os.getenv("SURVEILLANCE_CLIP_RECORDING_MODE", "CONTINUOUS").strip().upper()
+    )
+    clip_dir: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("SURVEILLANCE_CLIP_DIR", str(PACKAGE_ROOT / "clips"))
+        ).expanduser()
+    )
+    clip_segment_seconds: int = field(
+        default_factory=lambda: int(os.getenv("SURVEILLANCE_CLIP_SEGMENT_SECONDS", "60"))
+    )
+    clip_pre_roll_seconds: int = field(
+        default_factory=lambda: int(os.getenv("SURVEILLANCE_CLIP_PRE_ROLL_SECONDS", "5"))
+    )
+    clip_post_roll_seconds: int = field(
+        default_factory=lambda: int(os.getenv("SURVEILLANCE_CLIP_POST_ROLL_SECONDS", "5"))
+    )
+    clip_fps: float = field(
+        default_factory=lambda: float(os.getenv("SURVEILLANCE_CLIP_FPS", "10.0"))
+    )
+    live_stream_max_fps: float = field(
+        default_factory=lambda: float(os.getenv("SURVEILLANCE_LIVE_STREAM_MAX_FPS", "5.0"))
+    )
+    live_stream_jpeg_quality: int = field(
+        default_factory=lambda: int(os.getenv("SURVEILLANCE_LIVE_STREAM_JPEG_QUALITY", "70"))
+    )
