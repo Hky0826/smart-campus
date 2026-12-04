@@ -142,6 +142,7 @@ def test_stop_voice_loop_retains_running_qthread_until_finished():
         textChunkReceived = Signal(str)
         ragStatusChanged = Signal(str, str)
         navigationReceived = Signal(dict)
+        navigationCleared = Signal()
         citationsReceived = Signal(list)
         optionsReceived = Signal(list)
         turnCompleted = Signal()
@@ -253,3 +254,83 @@ assert px.blue() > 180 and px.red() < 120, f'Expected rendered royal-blue/indigo
 """
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15)
     assert proc.returncode == 0, f"QML regression check failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_duplex_session_never_closes_output_stream_during_inflight_write():
+    """Regression test: exiting chat while output_stream.write() is executing must not close the stream concurrently."""
+    import asyncio
+    import threading
+    import time
+    from unittest.mock import patch
+    from access_control.ui.access_control_gui.controllers.chatbot_controller import _LiveDuplexWorker
+
+    write_started = threading.Event()
+    write_in_progress = threading.Event()
+    concurrent_close_detected = False
+
+    class _FakeInputStream:
+        closed = False
+        def __init__(self, **_kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *_a):
+            self.closed = True
+        def abort(self): pass
+        def close(self):
+            self.closed = True
+
+    class _FakeOutputStream:
+        closed = False
+        def __init__(self, **_kwargs): pass
+        def start(self): pass
+        def write(self, _data):
+            nonlocal concurrent_close_detected
+            write_in_progress.set()
+            write_started.set()
+            # Simulate a slow blocking PortAudio/ALSA write (~150 ms)
+            time.sleep(0.15)
+            if self.closed:
+                concurrent_close_detected = True
+            write_in_progress.clear()
+        def abort(self):
+            nonlocal concurrent_close_detected
+            if write_in_progress.is_set():
+                concurrent_close_detected = True
+        def close(self):
+            nonlocal concurrent_close_detected
+            if write_in_progress.is_set():
+                concurrent_close_detected = True
+            self.closed = True
+
+    class _FakeWs:
+        def __init__(self):
+            self._sent_audio = False
+            self._closed = asyncio.Event()
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): pass
+        async def close(self):
+            self._closed.set()
+        async def send(self, _msg): pass
+        def __aiter__(self): return self
+        async def __anext__(self):
+            if not self._sent_audio:
+                self._sent_audio = True
+                return b"\x00\x01" * 960  # triggers player_loop -> output_stream.write
+            await self._closed.wait()
+            raise StopAsyncIteration
+
+    worker = _LiveDuplexWorker(MagicMock())
+
+    def _trigger_stop_mid_write():
+        assert write_started.wait(timeout=2.0), "write never started"
+        worker.stop()
+
+    stopper = threading.Thread(target=_trigger_stop_mid_write, daemon=True)
+    stopper.start()
+
+    with patch("access_control.ui.access_control_gui.controllers.chatbot_controller.sd.RawInputStream", _FakeInputStream), \
+         patch("access_control.ui.access_control_gui.controllers.chatbot_controller.sd.RawOutputStream", _FakeOutputStream), \
+         patch("access_control.ui.access_control_gui.controllers.chatbot_controller.websockets.connect", return_value=_FakeWs()):
+        asyncio.run(worker._duplex_session("ws://127.0.0.1:9999/ws"))
+
+    stopper.join(timeout=2.0)
+    assert concurrent_close_detected is False, "output_stream.abort()/close() ran concurrently with active write()!"

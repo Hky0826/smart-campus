@@ -148,6 +148,7 @@ class _LiveDuplexWorker(QThread):
     textChunkReceived = Signal(str)
     ragStatusChanged = Signal(str, str)
     navigationReceived = Signal(dict)
+    navigationCleared = Signal()
     citationsReceived = Signal(list)
     optionsReceived = Signal(list)
     turnCompleted = Signal()
@@ -320,10 +321,17 @@ class _LiveDuplexWorker(QThread):
             if abs(self._mic_gain - 1.0) > 1e-3:
                 samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
                 pcm_bytes = (samples * self._mic_gain).clip(-32768, 32767).astype(np.int16).tobytes()
-            loop.call_soon_threadsafe(mic_queue.put_nowait, pcm_bytes)
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(mic_queue.put_nowait, pcm_bytes)
+            except RuntimeError:
+                pass
 
         mic_stream = None
         output_stream = None
+        output_stream_lock = threading.Lock()
+        output_stream_closed = threading.Event()
+        in_flight_write: list[Any] = [None]
         try:
             mic_stream = sd.RawInputStream(
                 samplerate=16000,
@@ -370,59 +378,75 @@ class _LiveDuplexWorker(QThread):
                         is_busy_playing = val
                         self.busyChanged.emit(val)
 
+                def _safe_output_write(data: bytes) -> None:
+                    with output_stream_lock:
+                        if output_stream_closed.is_set() or self._stop_requested.is_set():
+                            return
+                        output_stream.write(data)
+
                 async def player_loop() -> None:
                     nonlocal playback_busy_until, last_speaker_rms
-                    with output_stream:
-                        while not self._stop_requested.is_set():
-                            if self._audio_play_queue is None:
-                                break
-                            try:
-                                pcm_bytes = await asyncio.wait_for(self._audio_play_queue.get(), timeout=0.1)
-                            except asyncio.TimeoutError:
-                                if time.monotonic() >= playback_busy_until:
-                                    set_busy(False)
-                                    self.assistantAudioLevelChanged.emit(0.0)
-                                    last_speaker_rms = 0.0
-                                continue
+                    with output_stream_lock:
+                        if output_stream_closed.is_set():
+                            return
+                        output_stream.start()
+                    while not self._stop_requested.is_set():
+                        if self._audio_play_queue is None:
+                            break
+                        try:
+                            pcm_bytes = await asyncio.wait_for(self._audio_play_queue.get(), timeout=0.1)
+                        except asyncio.TimeoutError:
+                            if time.monotonic() >= playback_busy_until:
+                                set_busy(False)
+                                self.assistantAudioLevelChanged.emit(0.0)
+                                last_speaker_rms = 0.0
+                            continue
 
-                            if pcm_bytes is None or self._stop_requested.is_set():
-                                break
+                        if pcm_bytes is None or self._stop_requested.is_set():
+                            break
 
-                            set_busy(True)
-                            if not first_audio_playback_started[0]:
-                                first_audio_playback_started[0] = True
-                                time_since_speech_end = (
-                                    (time.monotonic() - turn_speech_end_mono[0]) * 1000.0
-                                    if turn_speech_end_mono[0] > 0
-                                    else None
-                                )
-                                edge_timing.log_internal(
-                                    "AUDIO_PLAYBACK_START",
-                                    turn_id=turn_id[0],
-                                    time_since_speech_end_ms=time_since_speech_end,
-                                    pcm_bytes=len(pcm_bytes),
-                                )
-                            if abs(self._output_gain - 1.0) > 1e-3:
-                                samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
-                                pcm_bytes = (samples * self._output_gain).clip(-32768, 32767).astype(np.int16).tobytes()
+                        set_busy(True)
+                        if not first_audio_playback_started[0]:
+                            first_audio_playback_started[0] = True
+                            time_since_speech_end = (
+                                (time.monotonic() - turn_speech_end_mono[0]) * 1000.0
+                                if turn_speech_end_mono[0] > 0
+                                else None
+                            )
+                            edge_timing.log_internal(
+                                "AUDIO_PLAYBACK_START",
+                                turn_id=turn_id[0],
+                                time_since_speech_end_ms=time_since_speech_end,
+                                pcm_bytes=len(pcm_bytes),
+                            )
+                        if abs(self._output_gain - 1.0) > 1e-3:
+                            samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+                            pcm_bytes = (samples * self._output_gain).clip(-32768, 32767).astype(np.int16).tobytes()
 
-                            # Compute outgoing speaker RMS and feed AEC reference buffer (24 kHz -> 16 kHz)
-                            if aec is not None:
-                                spk_rms = aec.feed_speaker_pcm(pcm_bytes, sample_rate=24000)
-                            else:
-                                spk_samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
-                                spk_rms = float(np.sqrt(np.mean(spk_samples * spk_samples))) if spk_samples.size > 0 else 0.0
-                            last_speaker_rms = spk_rms
-                            self.assistantAudioLevelChanged.emit(min(1.0, max(0.0, spk_rms / 2500.0)))
+                        # Compute outgoing speaker RMS and feed AEC reference buffer (24 kHz -> 16 kHz)
+                        if aec is not None:
+                            spk_rms = aec.feed_speaker_pcm(pcm_bytes, sample_rate=24000)
+                        else:
+                            spk_samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+                            spk_rms = float(np.sqrt(np.mean(spk_samples * spk_samples))) if spk_samples.size > 0 else 0.0
+                        last_speaker_rms = spk_rms
+                        self.assistantAudioLevelChanged.emit(min(1.0, max(0.0, spk_rms / 2500.0)))
 
-                            duration = len(pcm_bytes) / 48000.0
-                            min_hangover = 0.20 if pipewire_aec_active else (0.40 if run_python_aec else 0.35)
-                            hangover_sec = max(min_hangover, self._cooling_off_ms / 1000.0)
-                            playback_busy_until = max(playback_busy_until, time.monotonic()) + duration + hangover_sec
-                            try:
-                                await loop.run_in_executor(None, output_stream.write, pcm_bytes)
-                            except Exception as exc:
-                                logger.warning("Audio playback chunk write error: %s", exc)
+                        duration = len(pcm_bytes) / 48000.0
+                        min_hangover = 0.20 if pipewire_aec_active else (0.40 if run_python_aec else 0.35)
+                        hangover_sec = max(min_hangover, self._cooling_off_ms / 1000.0)
+                        playback_busy_until = max(playback_busy_until, time.monotonic()) + duration + hangover_sec
+                        try:
+                            fut = loop.run_in_executor(None, _safe_output_write, pcm_bytes)
+                            in_flight_write[0] = fut
+                            await asyncio.shield(fut)
+                        except asyncio.CancelledError:
+                            break
+                        except Exception as exc:
+                            logger.warning("Audio playback chunk write error: %s", exc)
+                        finally:
+                            if in_flight_write[0] is not None and in_flight_write[0].done():
+                                in_flight_write[0] = None
 
                 async def receiver_loop() -> None:
                     nonlocal playback_busy_until, last_speaker_rms
@@ -531,6 +555,9 @@ class _LiveDuplexWorker(QThread):
                             elif event == "navigation":
                                 self.navigationReceived.emit(data)
                                 edge_timing.log_receive("NAVIGATION", turn_id=msg_turn_id, server_sent_at=server_sent_at)
+                            elif event == "navigation_clear":
+                                self.navigationCleared.emit()
+                                edge_timing.log_receive("NAVIGATION_CLEAR", turn_id=msg_turn_id, server_sent_at=server_sent_at)
                             elif event == "exit_session":
                                 edge_timing.log_receive("EXIT_SESSION", turn_id=msg_turn_id, server_sent_at=server_sent_at)
                                 self.exitRequested.emit()
@@ -542,6 +569,9 @@ class _LiveDuplexWorker(QThread):
                                 last_options[0] = opts
                                 self.citationsReceived.emit(cites)
                                 self.optionsReceived.emit(opts)
+                                nav_in_complete = data.get("navigation")
+                                if data.get("clear_navigation") or not nav_in_complete:
+                                    self.navigationCleared.emit()
                                 if intent == "EXIT":
                                     self.exitRequested.emit()
                                 edge_timing.log_receive(
@@ -835,13 +865,13 @@ class _LiveDuplexWorker(QThread):
                         break
                     await asyncio.sleep(0.1)
 
+                await mic_queue.put(None)
+                if self._audio_play_queue:
+                    await self._audio_play_queue.put(None)
                 player_task.cancel()
                 receiver_task.cancel()
                 sender_task.cancel()
                 watchdog_task.cancel()
-                await mic_queue.put(None)
-                if self._audio_play_queue:
-                    await self._audio_play_queue.put(None)
                 await asyncio.gather(player_task, receiver_task, sender_task, watchdog_task, return_exceptions=True)
         except Exception as exc:
             if not self._stop_requested.is_set():
@@ -854,14 +884,28 @@ class _LiveDuplexWorker(QThread):
             self._ws = None
             self._loop = None
             self._audio_play_queue = None
-            for stream in (mic_stream, output_stream):
-                if stream is not None:
+            # Wait for any in-flight PortAudio write in the executor thread before
+            # stopping/closing output_stream to prevent C-level use-after-free SIGSEGV.
+            pending_write = in_flight_write[0]
+            if pending_write is not None and not pending_write.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(pending_write), timeout=1.0)
+                except Exception:
+                    pass
+            output_stream_closed.set()
+            if mic_stream is not None:
+                try:
+                    if not getattr(mic_stream, "closed", False):
+                        mic_stream.abort()
+                        mic_stream.close()
+                except Exception:
+                    pass
+            if output_stream is not None:
+                with output_stream_lock:
                     try:
-                        stream.stop()
-                    except Exception:
-                        pass
-                    try:
-                        stream.close()
+                        if not getattr(output_stream, "closed", False):
+                            output_stream.abort()
+                            output_stream.close()
                     except Exception:
                         pass
         return session_disconnect_reason[0]
@@ -1032,6 +1076,7 @@ class ChatbotController(QObject):
         worker.textChunkReceived.connect(self._on_text_chunk)
         worker.ragStatusChanged.connect(self._on_rag_status)
         worker.navigationReceived.connect(self._on_navigation)
+        worker.navigationCleared.connect(self.clearNavigation)
         worker.citationsReceived.connect(self._on_citations)
         worker.optionsReceived.connect(self._on_options)
         worker.turnCompleted.connect(self._on_turn_completed)
@@ -1066,25 +1111,26 @@ class ChatbotController(QObject):
 
     def _disconnect_worker_ui_signals(self, worker: _LiveDuplexWorker) -> None:
         """Detach UI signals from a retiring worker so late events cannot leak into a new session."""
-        for sig in (
-            worker.listeningChanged,
-            worker.busyChanged,
-            worker.speechStateChanged,
-            worker.userAudioLevelChanged,
-            worker.assistantAudioLevelChanged,
-            worker.userTranscriptReceived,
-            worker.textChunkReceived,
-            worker.ragStatusChanged,
-            worker.navigationReceived,
-            worker.citationsReceived,
-            worker.optionsReceived,
-            worker.turnCompleted,
-            worker.responseReceived,
-            worker.exitRequested,
-            worker.errorOccurred,
+        for sig, slot in (
+            (worker.listeningChanged, self._set_listening),
+            (worker.busyChanged, self._set_busy),
+            (worker.speechStateChanged, self._set_speaking),
+            (worker.userAudioLevelChanged, self._set_user_audio_level),
+            (worker.assistantAudioLevelChanged, self._set_assistant_audio_level),
+            (worker.userTranscriptReceived, self._on_transcribed_text),
+            (worker.textChunkReceived, self._on_text_chunk),
+            (worker.ragStatusChanged, self._on_rag_status),
+            (worker.navigationReceived, self._on_navigation),
+            (worker.navigationCleared, self.clearNavigation),
+            (worker.citationsReceived, self._on_citations),
+            (worker.optionsReceived, self._on_options),
+            (worker.turnCompleted, self._on_turn_completed),
+            (worker.responseReceived, self._on_worker_response),
+            (worker.exitRequested, self.exitRequested.emit),
+            (worker.errorOccurred, self._set_error),
         ):
             try:
-                sig.disconnect()
+                sig.disconnect(slot)
             except Exception:
                 pass
 
@@ -1094,7 +1140,7 @@ class ChatbotController(QObject):
         if worker is not None:
             self._worker = None
             self._disconnect_worker_ui_signals(worker)
-            if worker.isRunning():
+            if worker.isRunning() or not worker.isFinished():
                 if worker not in self._retiring_workers:
                     self._retiring_workers.append(worker)
                 worker.stop()
