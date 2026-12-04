@@ -133,6 +133,13 @@ class SurveillanceLiveHub:
         for did in to_start:
             self._send_edge_stream_command(did, "start_stream", {"fps": fps, "width": width})
 
+    def on_edge_connected(self, device_id: str) -> None:
+        """If admins are already watching this camera when it connects/reconnects, start streaming immediately."""
+        with self._lock:
+            has_viewers = bool(self._subscribers.get(device_id))
+        if has_viewers:
+            self._send_edge_stream_command(device_id, "start_stream", {"fps": 5.0, "width": 640})
+
     def unsubscribe_all(self, ws: WebSocket) -> None:
         to_stop: List[str] = []
         with self._lock:

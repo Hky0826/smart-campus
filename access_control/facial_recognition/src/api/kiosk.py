@@ -718,6 +718,7 @@ def create_kiosk_router(
     access_pipeline: Callable[[], Any],
     chatbot_client: Callable[[], ChatbotClient],
     sync_status: Callable[[], str] | None = None,
+    publish_frame_fn: Callable[[Any, Any], None] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/kiosk", tags=["Edge Kiosk UI"])
     store = KioskStateStore(runtime_config())
@@ -754,6 +755,8 @@ def create_kiosk_router(
         pipeline = access_pipeline()
         try:
             result = pipeline.process_frame(frame)
+            if callable(publish_frame_fn):
+                publish_frame_fn(frame, result)
         except Exception as exc:
             logger.exception("Kiosk access verification failed")
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc

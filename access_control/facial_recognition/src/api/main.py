@@ -194,6 +194,7 @@ app.include_router(
         sync_status=lambda: "disabled"
         if not access_config().sync_enabled
         else ("connected" if _sync_engine and _sync_engine._running else "starting"),
+        publish_frame_fn=lambda frame, result: _sync_engine.publish_frame(frame, result) if _sync_engine is not None else None,
     )
 )
 

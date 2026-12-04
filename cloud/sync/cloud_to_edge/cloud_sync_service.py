@@ -837,6 +837,11 @@ async def edge_control_websocket(websocket: WebSocket):
     _WS_REGISTRY.register(device_id, websocket, loop)
     logger.info("Edge WebSocket registered for device %s", device_id)
     try:
+        from app.services.surveillance_hub import surveillance_live_hub
+        surveillance_live_hub.on_edge_connected(device_id)
+    except Exception:
+        pass
+    try:
         while True:
             raw = await websocket.receive_text()
             try:
