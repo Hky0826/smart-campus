@@ -8,14 +8,11 @@ import {
   Camera,
   ChevronLeft,
   ChevronRight,
-  CircleDot,
   Clock,
   Cpu,
   Eye,
   EyeOff,
   Film,
-  HardDrive,
-  History,
   MapPin,
   Play,
   Plus,
@@ -23,7 +20,6 @@ import {
   Radio,
   RefreshCw,
   Search,
-  ShieldAlert,
   Trash2,
   User,
   Users,
@@ -185,9 +181,14 @@ export function SurveillancePage() {
   // 3. Person Search & Live Sightings Query
   const computedRange = useMemo(() => {
     if (timePreset === 'custom') {
+      const toIso = (val) => {
+        if (!val) return '';
+        const d = new Date(val);
+        return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+      };
       return {
-        start: customStart ? new Date(customStart).toISOString() : '',
-        end: customEnd ? new Date(customEnd).toISOString() : '',
+        start: toIso(customStart),
+        end: toIso(customEnd),
       };
     }
     if (timePreset === 'all') return { start: '', end: '' };
@@ -1173,9 +1174,15 @@ export function SurveillancePage() {
                     <LiveCameraTile
                       key={m.device_id}
                       camera={fullCam}
-                      packet={livePackets[m.device_id]}
-                      showBoxes={showBoxes}
-                      onRecordClip={handleManualRecord}
+                      livePacket={livePackets[m.device_id]}
+                      showOverlays={showOverlays}
+                      recordingBusy={recordingCameraId === m.device_id}
+                      onManualRecord={handleManualRecord}
+                      onSelect={() => navigate('/dashboard/surveillance/live')}
+                      onOpenHistory={(c) => {
+                        setHistoryCameraId(c.device_id);
+                        setActiveTab('history');
+                      }}
                     />
                   );
                 })}

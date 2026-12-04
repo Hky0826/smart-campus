@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { useAuthSession } from '../../providers/AuthProvider';
 import { useTheme } from '../../providers/ThemeProvider';
+import { ErrorBoundary } from '../ui/ErrorBoundary';
 import { CommandPalette } from './CommandPalette';
 
 const OVERVIEW_ITEM = {
@@ -499,7 +500,9 @@ export function AppShell() {
           }`}
         >
           <div className={isMapFullBleed ? 'h-full w-full' : 'max-w-[1440px] mx-auto'}>
-            <Outlet />
+            <ErrorBoundary resetKey={location.pathname}>
+              <Outlet />
+            </ErrorBoundary>
           </div>
         </main>
       </div>

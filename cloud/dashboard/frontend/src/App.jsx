@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ThemeProvider } from './providers/ThemeProvider';
 import { ToastProvider } from './providers/ToastProvider';
 import { AuthProvider, useAuthSession } from './providers/AuthProvider';
+import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { AppShell } from './components/layout/AppShell';
 import { SessionExpiryModal } from './components/layout/SessionExpiryModal';
 import { LoginPage } from './pages/LoginPage';
@@ -130,24 +131,26 @@ function AuthenticatedRoutes() {
 
 export default function App() {
   return (
-    <ThemeProvider>
-      <QueryClientProvider client={queryClient}>
-        <ToastProvider>
-          <BrowserRouter>
-            <Routes>
-              <Route path="/enroll/*" element={<SelfEnrollPortalPage />} />
-              <Route
-                path="*"
-                element={
-                  <AuthProvider>
-                    <AuthenticatedRoutes />
-                  </AuthProvider>
-                }
-              />
-            </Routes>
-          </BrowserRouter>
-        </ToastProvider>
-      </QueryClientProvider>
-    </ThemeProvider>
+    <ErrorBoundary title="Smart Campus Console encountered an unexpected error">
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <BrowserRouter>
+              <Routes>
+                <Route path="/enroll/*" element={<SelfEnrollPortalPage />} />
+                <Route
+                  path="*"
+                  element={
+                    <AuthProvider>
+                      <AuthenticatedRoutes />
+                    </AuthProvider>
+                  }
+                />
+              </Routes>
+            </BrowserRouter>
+          </ToastProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
   );
 }
