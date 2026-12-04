@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowLeft, Cpu, KeyRound, Layers, Plus, QrCode, RefreshCw, RotateCw, Search, Shield, UserPlus, X } from 'lucide-react';
+import { Activity, ArrowLeft, ChevronLeft, ChevronRight, Cpu, KeyRound, Layers, Plus, QrCode, RefreshCw, RotateCw, Search, Shield, UserPlus, X } from 'lucide-react';
 import { cloudApi, formatDateTime } from '../lib/cloudApi';
 import { useToast } from '../providers/ToastProvider';
 import { StatusBadge } from '../components/ui/StatusBadge';
@@ -20,6 +20,10 @@ export function DeviceDetailPage() {
   const [pairingDetails, setPairingDetails] = useState(null);
   const [userSearch, setUserSearch] = useState('');
   const [showUserPicker, setShowUserPicker] = useState(false);
+  const [eventSearch, setEventSearch] = useState('');
+  const [eventStatusFilter, setEventStatusFilter] = useState('ALL'); // 'ALL' | 'SUCCESS' | 'FAILED'
+  const [eventPage, setEventPage] = useState(1);
+  const EVENTS_PER_PAGE = 8;
 
   const { data, isLoading } = useQuery({
     queryKey: ['device-detail', deviceId],
@@ -172,6 +176,24 @@ export function DeviceDetailPage() {
 
   const metrics = data?.metrics_24h || { attempts: 0, failures: 0, success_rate: 100 };
   const logs = data?.recent_logs || [];
+  const filteredLogs = logs.filter((l) => {
+    const isSuccess = l.auth_status === 'SUCCESS';
+    if (eventStatusFilter === 'SUCCESS' && !isSuccess) return false;
+    if (eventStatusFilter === 'FAILED' && isSuccess) return false;
+    const q = eventSearch.trim().toLowerCase();
+    if (!q) return true;
+    return [l.full_name, l.email, l.reason, l.auth_status]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+      .includes(q);
+  });
+  const totalEventPages = Math.max(1, Math.ceil(filteredLogs.length / EVENTS_PER_PAGE));
+  const safeEventPage = Math.min(eventPage, totalEventPages);
+  const paginatedLogs = filteredLogs.slice(
+    (safeEventPage - 1) * EVENTS_PER_PAGE,
+    safeEventPage * EVENTS_PER_PAGE
+  );
   const assignedGroupIds = dev.assigned_group_ids || [];
   const inheritedGroupIds = dev.inherited_node_group_ids || [];
   const directUsers = dev.allowed_users || [];
@@ -449,30 +471,145 @@ export function DeviceDetailPage() {
         </div>
 
         {/* Recent Door Events */}
-        <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-3">
-          <h2 className="text-base font-bold">Recent Door Events</h2>
-          {logs.length === 0 ? (
-            <p className="text-sm text-slate-500 py-8 text-center">No events recorded on this device.</p>
-          ) : (
-            logs.map((l) => (
-              <div key={l.log_id} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-                <div>
+        <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 flex flex-col gap-4 self-start">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-bold">Recent Door Events</h2>
+              <span className="text-xs font-semibold text-slate-400">
+                ({filteredLogs.length}{filteredLogs.length !== logs.length ? ` of ${logs.length}` : ''})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard/logs')}
+              className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+            >
+              View Full Logs →
+            </button>
+          </div>
+
+          {logs.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5">
+                {[
+                  { id: 'ALL', label: 'All' },
+                  { id: 'SUCCESS', label: 'Success' },
+                  { id: 'FAILED', label: 'Denied' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setEventStatusFilter(opt.id);
+                      setEventPage(1);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                      eventStatusFilter === opt.id
+                        ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative flex-1 min-w-[180px] max-w-xs">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={eventSearch}
+                  onChange={(e) => {
+                    setEventSearch(e.target.value);
+                    setEventPage(1);
+                  }}
+                  placeholder="Filter by user or reason..."
+                  className="w-full pl-8 pr-7 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs"
+                />
+                {eventSearch && (
                   <button
                     type="button"
-                    onClick={() => l.user_id && navigate(`/dashboard/users/${l.user_id}`)}
-                    className="text-sm font-bold text-slate-900 dark:text-slate-100 hover:text-indigo-600 text-left"
+                    onClick={() => {
+                      setEventSearch('');
+                      setEventPage(1);
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    aria-label="Clear event search"
                   >
-                    {l.full_name} {l.email && <span className="font-mono text-xs text-slate-500">({l.email})</span>}
+                    <X className="w-3.5 h-3.5" />
                   </button>
-                  <div className="text-xs text-slate-500 mt-0.5">
-                    {formatDateTime(l.timestamp)} {l.reason && `· ${l.reason}`}
+                )}
+              </div>
+            </div>
+          )}
+
+          {logs.length === 0 ? (
+            <p className="text-sm text-slate-500 py-8 text-center">No events recorded on this device.</p>
+          ) : filteredLogs.length === 0 ? (
+            <p className="text-sm text-slate-500 py-8 text-center">No events match the current filter.</p>
+          ) : (
+            <>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+                {paginatedLogs.map((l) => (
+                  <div
+                    key={l.log_id}
+                    className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => l.user_id && navigate(`/dashboard/users/${l.user_id}`)}
+                        className="text-xs font-bold text-slate-900 dark:text-slate-100 hover:text-indigo-600 text-left truncate block max-w-full"
+                      >
+                        {l.full_name}
+                        {l.email && (
+                          <span className="font-mono text-[11px] font-normal text-slate-500 ml-1">
+                            ({l.email})
+                          </span>
+                        )}
+                      </button>
+                      <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                        {formatDateTime(l.timestamp)}
+                        {l.reason && ` · ${l.reason}`}
+                      </div>
+                    </div>
+                    <StatusBadge variant={l.auth_status === 'SUCCESS' ? 'success' : 'danger'}>
+                      {l.auth_status}
+                    </StatusBadge>
+                  </div>
+                ))}
+              </div>
+
+              {totalEventPages > 1 && (
+                <div className="flex items-center justify-between pt-1 text-xs text-slate-500">
+                  <span>
+                    Showing {(safeEventPage - 1) * EVENTS_PER_PAGE + 1}–
+                    {Math.min(safeEventPage * EVENTS_PER_PAGE, filteredLogs.length)} of {filteredLogs.length}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={safeEventPage <= 1}
+                      onClick={() => setEventPage((p) => Math.max(1, p - 1))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                    </button>
+                    <span className="px-2 font-mono text-[11px] font-bold">
+                      {safeEventPage} / {totalEventPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeEventPage >= totalEventPages}
+                      onClick={() => setEventPage((p) => Math.min(totalEventPages, p + 1))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      Next <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
-                <StatusBadge variant={l.auth_status === 'SUCCESS' ? 'success' : 'danger'}>
-                  {l.auth_status}
-                </StatusBadge>
-              </div>
-            ))
+              )}
+            </>
           )}
         </div>
       </div>
