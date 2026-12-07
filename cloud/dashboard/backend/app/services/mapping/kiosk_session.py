@@ -90,7 +90,7 @@ def create_kiosk_session(
 ) -> dict[str, Any]:
     token = secrets.token_hex(24)  # 48 hex chars
     ttl_minutes = int(os.getenv("KIOSK_SESSION_TTL_MINUTES", "15"))
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     expires_at = now + datetime.timedelta(minutes=ttl_minutes)
 
     base_url = get_mobile_base_url(request)
@@ -138,7 +138,7 @@ def get_kiosk_session(db: Session, token: str) -> dict[str, Any] | None:
     if not _TOKEN_RE.match(clean):
         return None
 
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     row = (
         db.query(KioskSession)
         .filter(KioskSession.session_token == clean, KioskSession.expires_at > now)
@@ -170,7 +170,7 @@ def get_kiosk_session(db: Session, token: str) -> dict[str, Any] | None:
 
 
 def cleanup_expired_sessions(db: Session) -> int:
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     deleted = db.query(KioskSession).filter(KioskSession.expires_at < now).delete(synchronize_session=False)
     if deleted:
         db.commit()

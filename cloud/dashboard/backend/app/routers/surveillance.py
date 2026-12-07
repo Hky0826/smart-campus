@@ -29,7 +29,12 @@ from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.database import SessionLocal, get_db
 from app.core.private_storage import safe_existing_path
-from app.core.security import get_sha256_hash, verify_super_admin, verify_system_admin
+from app.core.security import (
+    extract_request_token,
+    resolve_admin_session,
+    verify_super_admin,
+    verify_system_admin,
+)
 from app.models.models import (
     Admin,
     Building,
@@ -145,37 +150,17 @@ def _serialize_clip(
 
 
 def _authenticate_admin_websocket(websocket: WebSocket) -> Optional[Admin]:
-    token = websocket.cookies.get(settings.ACCESS_COOKIE_NAME)
-    if not token:
-        auth = websocket.headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            token = auth[7:].strip()
+    token = extract_request_token(websocket, settings.ACCESS_COOKIE_NAME)
     if not token:
         return None
-    try:
-        settings.validate_security()
-        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
-        admin_id = str(payload.get("sub") or "")
-        jti = payload.get("jti")
-        suid = payload.get("session_id")
-        if not admin_id or not jti or not suid or payload.get("principal_type") != "ADMIN":
-            return None
-    except jwt.PyJWTError:
-        return None
-
     db = SessionLocal()
     try:
-        sess = db.query(JWTSession).filter_by(jti=jti, session_uuid=suid, is_revoked=False).first()
-        if sess is None:
-            sess = db.query(JWTSession).filter_by(token_hash=get_sha256_hash(token), is_revoked=False).first()
-        if not sess or sess.expires_at < dt.datetime.utcnow():
-            return None
-        admin = db.query(Admin).options(joinedload(Admin.user)).filter_by(admin_id=admin_id).first()
-        if not admin or sess.user_id != admin.user_id or not admin.user.is_active:
-            return None
-        if admin.admin_type not in {"SUPER_ADMIN", "SYSTEM_ADMIN"}:
+        _admin_id, _session, admin = resolve_admin_session(token, db, verify_exp=True, load_admin=True)
+        if not admin or admin.admin_type not in {"SUPER_ADMIN", "SYSTEM_ADMIN"}:
             return None
         return admin
+    except HTTPException:
+        return None
     finally:
         db.close()
 
@@ -214,7 +199,7 @@ def list_surveillance_cameras(
         .all()
     }
 
-    now = dt.datetime.utcnow()
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     cat_filter = (category or "ALL").strip().upper()
     cameras = []
     for d in devices:
@@ -432,7 +417,7 @@ def search_user_footage(
         elif cat == "ACCESS_CONTROL":
             dev_query = dev_query.filter(Device.device_type != "SURVEILLANCE_CAM")
 
-        online_cutoff = dt.datetime.utcnow() - dt.timedelta(seconds=90)
+        online_cutoff = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(seconds=90)
         for d in dev_query.order_by(Device.device_name.asc()).all():
             live_state = surveillance_live_hub.get_camera_live_state(d.device_id)
             ws_connected = _is_ws_connected(d.device_id)
@@ -524,7 +509,7 @@ def get_camera_timeline(
         raise HTTPException(status_code=404, detail="Camera device not found")
 
     try:
-        day_dt = dt.datetime.strptime(date, "%Y-%m-%d") if date else dt.datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        day_dt = dt.datetime.strptime(date, "%Y-%m-%d") if date else dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).replace(hour=0, minute=0, second=0, microsecond=0)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Invalid date format; expected YYYY-MM-DD") from exc
 
@@ -886,7 +871,7 @@ def get_surveillance_storage_stats(
     db: Session = Depends(get_db),
     current_admin=Depends(verify_system_admin),
 ):
-    now = dt.datetime.utcnow()
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     total_clips = db.query(func.count(SurveillanceClip.clip_id)).scalar() or 0
     total_bytes = db.query(func.coalesce(func.sum(SurveillanceClip.file_size_bytes), 0)).scalar() or 0
     bookmarked_clips = (
@@ -949,7 +934,7 @@ def purge_expired_surveillance_clips(
     current_admin=Depends(verify_super_admin),
 ):
     """Purge unbookmarked clips past their 90-day retention window (preserves bookmarked evidence)."""
-    now = dt.datetime.utcnow()
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     expired = (
         db.query(SurveillanceClip)
         .filter(

@@ -49,17 +49,10 @@ from app.services.live_face_enrollment import (
     start_live_session,
 )
 
-try:
-    import sys as _sys
-    _cloud_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
-    if _cloud_root not in _sys.path:
-        _sys.path.insert(0, _cloud_root)
-    from sync.cloud_to_edge.cloud_sync_service import push_sync_to_all_edges
-except Exception:
-    try:
-        from cloud_sync_service import push_sync_to_all_edges
-    except Exception:
-        push_sync_to_all_edges = None
+from app.services.edge_sync import (
+    is_edge_sync_available,
+    push_sync_to_all_edges,
+)
 
 def slugify(text: str) -> str:
     text = text.upper().strip()
@@ -222,21 +215,11 @@ def apply_user_update(db: Session, user: User, user_data: dict):
         if field in ["role_id", "role_ids"]:
             continue
         setattr(user, field, val)
-    user.updated_at = datetime.datetime.utcnow()
+    user.updated_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
-# Import the edge push helper from the downstream sync service
-try:
-    import os as _os, sys as _sys
-    _cloud_root = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), "..", "..", "..", ".."))
-    if _cloud_root not in _sys.path:
-        _sys.path.insert(0, _cloud_root)
-    from sync.cloud_to_edge.cloud_sync_service import push_sync_to_all_edges as _push_sync_to_all_edges
-    _PUSH_SYNC_AVAILABLE = True
-except Exception as _e:
-    import logging as _logging
-    _logging.getLogger("IAMRouter").warning(f"Could not import push_sync_to_all_edges: {_e}. Edge push disabled.")
-    _push_sync_to_all_edges = None
-    _PUSH_SYNC_AVAILABLE = False
+# Edge push helper is imported via app.services.edge_sync above.
+_push_sync_to_all_edges = push_sync_to_all_edges
+_PUSH_SYNC_AVAILABLE = is_edge_sync_available()
 
 # Temporary in-memory session store for live enrollment
 enrollment_sessions = {}
@@ -338,7 +321,7 @@ def _replace_user_enrollment(
                 model_name=model_name,
                 embedding=embedding,
             ))
-        user.updated_at = datetime.datetime.utcnow()
+        user.updated_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         db.commit()
         db.refresh(user)
     except Exception:
@@ -365,7 +348,7 @@ def _schedule_edge_sync(background_tasks: Optional[BackgroundTasks]) -> None:
 
 def _touch_user(user: Optional[User]) -> None:
     if user is not None:
-        user.updated_at = datetime.datetime.utcnow()
+        user.updated_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
 # ==========================================
@@ -726,7 +709,7 @@ def update_access_group(
         normalized_rules = _validate_and_normalize_membership_rules(db, group_in.membership_rules)
         group.membership_rules = normalized_rules or None
 
-    group.updated_at = datetime.datetime.utcnow()
+    group.updated_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
     record_audit(
         db,
@@ -989,7 +972,7 @@ def get_user_detail(user_id: int, db: Session = Depends(get_db), current_admin=D
         .limit(15)
         .all()
     )
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     sessions = (
         db.query(JWTSession)
         .filter(
@@ -1108,7 +1091,7 @@ def bulk_update_user_status(
     users = db.query(User).filter(User.user_id.in_(target_ids)).all()
     if not users:
         raise HTTPException(status_code=404, detail="No matching users found")
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     for user in users:
         user.is_active = payload.is_active
         user.updated_at = now
@@ -1142,7 +1125,7 @@ def bulk_assign_user_role(
     users = db.query(User).options(selectinload(User.roles)).filter(User.user_id.in_(target_ids)).all()
     if not users:
         raise HTTPException(status_code=404, detail="No matching users found")
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     for user in users:
         if payload.mode == "replace":
             user.roles = [role]
@@ -1271,7 +1254,7 @@ def get_user_effective_access(user_id: int, db: Session = Depends(get_db), curre
 
     user_role_ids = {r.role_id for r in (user.roles or [])}
     role_name_map = {r.role_id: r.role_name for r in (user.roles or [])}
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
     blockers = []
     if not user.is_active:
@@ -1521,7 +1504,7 @@ def _validate_csv_import_rows(db: Session, csv_text: str) -> dict:
                     errors.append("access_expiry must be ISO datetime (YYYY-MM-DDTHH:MM)")
                     expiry_dt = None
             else:
-                expiry_dt = datetime.datetime.utcnow() + datetime.timedelta(days=1)
+                expiry_dt = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(days=1)
             resolved_profile = {
                 "visitor_id": norm.get("visitor_id") or None,
                 "id_number": id_number,
@@ -2205,7 +2188,7 @@ def create_visitor(visitor_in: schemas.VisitorCreate, background_tasks: Backgrou
         id_number=visitor_in.id_number,
         organization=visitor_in.organization,
         visit_purpose=visitor_in.visit_purpose,
-        access_start=visitor_in.access_start or user.enrolled_at or datetime.datetime.utcnow(),
+        access_start=visitor_in.access_start or user.enrolled_at or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
         access_expiry=visitor_in.access_expiry,
         registered_by=visitor_in.registered_by if visitor_in.registered_by else current_admin.user_id
     )

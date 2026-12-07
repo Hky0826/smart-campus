@@ -36,40 +36,12 @@ def get_timing_log_file_path() -> Path:
     return _LOG_FILE_PATH
 
 
-def now_iso() -> str:
-    """Return current UTC timestamp in ISO 8601 format with milliseconds."""
-    return datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-
-def now_formatted() -> str:
-    """Return local timestamp in human-readable [YYYY-MM-DD HH:MM:SS.mmm]."""
-    now = datetime.datetime.now()
-    return now.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-
-
-def parse_iso(iso_str: str | None) -> datetime.datetime | None:
-    """Parse an ISO 8601 string to a datetime object, returning None on failure."""
-    if not iso_str:
-        return None
-    try:
-        return datetime.datetime.fromisoformat(iso_str)
-    except Exception:
-        return None
-
-
-def calc_transit_delay_ms(sent_at_iso: str | None) -> float | None:
-    """
-    Calculate transit delay in ms by comparing sent_at timestamp to now.
-    Note: Clock drift between machines may affect this value.
-    """
-    sent_dt = parse_iso(sent_at_iso)
-    if sent_dt is None:
-        return None
-    now_dt = datetime.datetime.now(datetime.timezone.utc)
-    if sent_dt.tzinfo is None:
-        sent_dt = sent_dt.replace(tzinfo=datetime.timezone.utc)
-    delay_ms = (now_dt - sent_dt).total_seconds() * 1000.0
-    return round(delay_ms, 2)
+from shared.edge_common.timing_logger import (
+    calc_transit_delay_ms,
+    now_formatted,
+    now_iso,
+    parse_iso,
+)
 
 
 class EdgeTimingLogger:

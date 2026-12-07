@@ -178,7 +178,7 @@ class SurveillanceLiveHub:
                 }
             )
 
-        now_iso = payload.get("timestamp") or (dt.datetime.utcnow().isoformat() + "Z")
+        now_iso = payload.get("timestamp") or (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat() + "Z")
         packet = {
             "type": "live_frame",
             "device_id": device_id,

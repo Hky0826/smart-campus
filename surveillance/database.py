@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import sqlite3
 import threading
 from array import array
@@ -13,6 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
+from shared.edge_common.sqlite_connection import EdgeSQLiteConnectionPool
 from .utils.matching import FaceTemplate, count_templates_by_user
 
 logger = logging.getLogger(__name__)
@@ -29,21 +31,39 @@ class SurveillanceDatabaseError(RuntimeError):
 
 
 class SurveillanceUserRepository:
-    """Local SQLite repository for registered AuraFace embeddings and surveillance event logs."""
+    """Local SQLite/SQLCipher repository for registered AuraFace embeddings and surveillance event logs."""
 
-    def __init__(self, db_path: str | Path = "surveillance.db") -> None:
+    def __init__(self, db_path: str | Path = "surveillance.db", encryption_key: str = "") -> None:
         self.db_path = Path(db_path)
+        self.encryption_key = (
+            encryption_key
+            or os.getenv("SURVEILLANCE_DB_ENCRYPTION_KEY", "")
+            or os.getenv("EDGE_DB_ENCRYPTION_KEY", "")
+        )
         self.lock = threading.Lock()
+        self._pool = EdgeSQLiteConnectionPool(
+            self.db_path,
+            encryption_key=self.encryption_key,
+            foreign_keys=True,
+            wal_mode=True,
+            busy_timeout_ms=5000,
+            row_factory=sqlite3.Row,
+            create_parent=True,
+        )
         self.initialize_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        return conn
+        return self._pool.acquire()
+
+    def close(self) -> None:
+        """Close all pooled SQLite/SQLCipher handles."""
+        self._pool.close()
+
+    def __enter__(self) -> "SurveillanceUserRepository":
+        return self
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb) -> None:
+        self.close()
 
     def initialize_schema(self) -> None:
         """Create necessary database tables for surveillance."""

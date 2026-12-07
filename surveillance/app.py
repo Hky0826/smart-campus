@@ -15,7 +15,11 @@ from .database import SurveillanceUserRepository
 from .sync import SurveillanceSyncEngine, claim_surveillance_device, create_surveillance_app
 
 config = SurveillanceConfig()
-repository = SurveillanceUserRepository(config.database_path)
+config.validate_security()
+repository = SurveillanceUserRepository(
+    config.database_path,
+    encryption_key=config.database_encryption_key,
+)
 
 sync_engine = SurveillanceSyncEngine.from_config(config, repository)
 app = create_surveillance_app(repository, sync_engine=sync_engine)

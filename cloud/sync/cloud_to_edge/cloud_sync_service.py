@@ -365,7 +365,7 @@ def _authenticate_device_websocket(websocket: WebSocket, db: Session) -> Optiona
     )
     if not hmac.compare_digest(expected, signature):
         return None
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     db.query(DeviceRequestNonce).filter(DeviceRequestNonce.expires_at < now).delete(synchronize_session=False)
     if db.query(DeviceRequestNonce).filter_by(device_id=device_id, nonce=nonce).first():
         return None
@@ -498,7 +498,7 @@ class SQLAlchemyDownstreamHandler(AbstractDownstreamHandler):
                 ip_address=f"{reg.ip_address}:{reg.port}",
                 callback_url=callback_url,
                 is_active=True,
-                last_heartbeat=datetime.datetime.utcnow()
+                last_heartbeat=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
             )
             db.add(device)
             logger.info(f"Registered new device: {reg.device_id} at {reg.ip_address}:{reg.port}")
@@ -508,7 +508,7 @@ class SQLAlchemyDownstreamHandler(AbstractDownstreamHandler):
             device.callback_url = callback_url
             device.device_name = reg.device_name
             device.node_id = reg.node_id
-            device.last_heartbeat = datetime.datetime.utcnow()
+            device.last_heartbeat = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
             logger.info(f"Updated registered device: {reg.device_id} to {reg.ip_address}:{reg.port}")
         
         try:
@@ -631,7 +631,7 @@ class SQLAlchemyDownstreamHandler(AbstractDownstreamHandler):
                 user_id=u.user_id,
                 face_vector_b64=legacy_face_vector_b64,
                 is_active=1 if u.is_active else 0,
-                last_synced_at=u.enrolled_at.isoformat() if u.enrolled_at else datetime.datetime.utcnow().isoformat(),
+                last_synced_at=u.enrolled_at.isoformat() if u.enrolled_at else datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat(),
                 embeddings=embeddings_payload
                 ,visitor_start=(u.visitor.access_start.isoformat() if u.visitor and u.visitor.access_start else (u.enrolled_at.isoformat() if u.visitor and u.enrolled_at else None))
                 ,visitor_expiry=u.visitor.access_expiry.isoformat() if u.visitor else None
@@ -646,14 +646,14 @@ class SQLAlchemyDownstreamHandler(AbstractDownstreamHandler):
             RoleSyncResponse(
                 role_id=r.role_id,
                 role_name=r.role_name,
-                last_synced_at=r.created_at.isoformat() if r.created_at else datetime.datetime.utcnow().isoformat()
+                last_synced_at=r.created_at.isoformat() if r.created_at else datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()
             ) for r in roles_list
         ]
 
         # Fetching Resolved RBAC Rules (direct roles + access group roles + direct/group users)
         from app.services.rbac_resolver import resolve_all_device_policies, resolve_all_node_policies
 
-        now_iso = datetime.datetime.utcnow().isoformat()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()
         node_policies = resolve_all_node_policies(db)
         device_policies = resolve_all_device_policies(db)
 
@@ -704,7 +704,7 @@ class SQLAlchemyDownstreamHandler(AbstractDownstreamHandler):
             UserRoleSyncResponse(
                 user_id=ur.user_id,
                 role_id=ur.role_id,
-                last_synced_at=datetime.datetime.utcnow().isoformat()
+                last_synced_at=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()
             ) for ur in user_roles_list
         ]
 
@@ -836,14 +836,26 @@ def push_sync_to_all_edges(db: Optional[Session] = None) -> None:
 @router.websocket("/ws")
 async def edge_control_websocket(websocket: WebSocket):
     """Outbound device-initiated WebSocket for NAT-friendly instant revocations and sync triggers."""
-    db = SessionLocal()
-    device_id: str | None = None
-    try:
-        device = _authenticate_device_websocket(websocket, db)
-        if device is not None:
-            device_id = str(device.device_id)
-    finally:
-        db.close()
+    def _auth_ws_device() -> str | None:
+        db = SessionLocal()
+        try:
+            device = _authenticate_device_websocket(websocket, db)
+            return str(device.device_id) if device is not None else None
+        finally:
+            db.close()
+
+    def _record_ws_heartbeat(dev_id: str) -> None:
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        db_hb = SessionLocal()
+        try:
+            dev_row = db_hb.query(Device).filter_by(device_id=dev_id).first()
+            if dev_row:
+                dev_row.last_heartbeat = now
+                db_hb.commit()
+        finally:
+            db_hb.close()
+
+    device_id = await asyncio.to_thread(_auth_ws_device)
 
     if not device_id:
         await websocket.close(code=4401, reason="Unauthorized device")
@@ -857,7 +869,7 @@ async def edge_control_websocket(websocket: WebSocket):
         from app.services.surveillance_hub import surveillance_live_hub
         surveillance_live_hub.on_edge_connected(device_id)
     except Exception:
-        pass
+        logger.debug("Surveillance live hub connect hook skipped for %s", device_id, exc_info=True)
     try:
         while True:
             raw = await websocket.receive_text()
@@ -866,15 +878,7 @@ async def edge_control_websocket(websocket: WebSocket):
             except Exception:
                 msg = {}
             if msg.get("type") == "ping":
-                now = datetime.datetime.utcnow()
-                db_hb = SessionLocal()
-                try:
-                    dev_row = db_hb.query(Device).filter_by(device_id=device_id).first()
-                    if dev_row:
-                        dev_row.last_heartbeat = now
-                        db_hb.commit()
-                finally:
-                    db_hb.close()
+                await asyncio.to_thread(_record_ws_heartbeat, device_id)
                 await websocket.send_json({
                     "type": "pong",
                     "server_utc_time": datetime.datetime.now(datetime.timezone.utc).isoformat(),

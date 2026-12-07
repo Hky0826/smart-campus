@@ -178,7 +178,7 @@ def handle_personal_request(route: PersonalRoute, context: AuthenticatedChatCont
             now_utc = (
                 local_now.astimezone(dt.timezone.utc).replace(tzinfo=None)
                 if local_now.tzinfo is not None
-                else dt.datetime.utcnow()
+                else dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
             )
             lookup = repository.appointment_participant_location(
                 context,

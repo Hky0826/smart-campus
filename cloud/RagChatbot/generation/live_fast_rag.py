@@ -47,34 +47,7 @@ Rules for Conversational Spoken Output:
 """.strip()
 
 
-def _format_chat_history(chat_history: Optional[List[Any]], max_turns: int = 3) -> str:
-    """Format recent conversation turns for in-prompt conversational context."""
-    if not chat_history:
-        return ""
-    lines = []
-    recent_turns = chat_history[-max_turns:]
-    for turn in recent_turns:
-        u, a = None, None
-        if isinstance(turn, dict):
-            u = turn.get("user")
-            a = turn.get("assistant")
-            if not u and not a and "role" in turn:
-                role = str(turn.get("role", "")).lower()
-                content = str(turn.get("content", "")).strip()
-                if role in ("user", "human"):
-                    u = content
-                elif role in ("assistant", "model", "bot"):
-                    a = content
-        else:
-            u = getattr(turn, "user", None)
-            a = getattr(turn, "assistant", None)
-        if u:
-            lines.append(f"User: {str(u).strip()}")
-        if a:
-            lines.append(f"Assistant: {str(a).strip()}")
-    if not lines:
-        return ""
-    return "--- RECENT CONVERSATION IN THIS SESSION ---\n" + "\n".join(lines) + "\n\n"
+from RagChatbot.utils.history import format_chat_history as _format_chat_history
 
 
 class LiveFastRAG:

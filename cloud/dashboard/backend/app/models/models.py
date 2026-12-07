@@ -6,6 +6,10 @@ from sqlalchemy.types import UserDefinedType
 from sqlalchemy.orm import relationship, synonym
 from app.core.database import Base
 
+
+def _utc_now_naive() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
 class VECTOR(UserDefinedType):
     def __init__(self, dim):
         self.dim = dim
@@ -116,7 +120,7 @@ class Role(Base):
     role_name = Column(String(50), unique=True, nullable=False)
     description = Column(Text, nullable=True)
     is_system = Column(Boolean, default=False, server_default="0", nullable=False)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
     
     users = relationship("User", secondary="user_roles", back_populates="roles")
     node_rbac = relationship("NodeRBAC", back_populates="role", cascade="all, delete-orphan")
@@ -131,8 +135,8 @@ class User(Base):
     family_name = Column(String(150), nullable=False)
     email = Column(String(255), unique=True, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
-    enrolled_at = Column(DateTime, default=datetime.datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+    enrolled_at = Column(DateTime, default=_utc_now_naive)
+    updated_at = Column(DateTime, default=_utc_now_naive, onupdate=_utc_now_naive)
     last_seen = Column(DateTime, nullable=True)
     last_known_location = Column(Integer, ForeignKey("nodes.node_id"), nullable=True)
     
@@ -208,7 +212,7 @@ class UserImage(Base):
     template_name = Column(Enum("front", "left_30", "right_30", "left_60", "right_60", "slightly_up", "slightly_down", "low_light"), nullable=False)
     # Opaque server-side object key; never a client filename or public URL.
     image_path = Column(String(500), nullable=False)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
     
     user = relationship("User", back_populates="images")
     
@@ -223,7 +227,7 @@ class UserFaceEmbedding(Base):
     template_name = Column(String(50), nullable=False)
     model_name = Column(Enum("arcface_mobilefacenet", "arcface_r50", "openvc_sface", "auraface"), nullable=False)
     embedding = Column(LargeBinary, nullable=False)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
     
     user = relationship("User", back_populates="embeddings")
     
@@ -424,7 +428,7 @@ class UploadedDocument(Base):
     faculty_code = Column(String(32), nullable=True)
     target_audience = Column(Enum("UNDERGRADUATE", "POSTGRADUATE", "INTERNATIONAL", "STAFF", "STUDENT", "ALL"), default="ALL", nullable=False)
     validity_year = Column(Integer, nullable=True)
-    uploaded_at = Column(DateTime, default=datetime.datetime.utcnow)
+    uploaded_at = Column(DateTime, default=_utc_now_naive)
     is_active = Column(Boolean, default=True, nullable=False)
     chunking_status = Column(Enum("PENDING", "PROCESSING", "COMPLETED", "FAILED"), default="PENDING", nullable=False)
     
@@ -448,7 +452,7 @@ class DocumentChunk(Base):
     parent_chunk_id = Column(Integer, ForeignKey("document_chunks.chunk_id", ondelete="CASCADE"), nullable=True)
     section_path = Column(String(500), nullable=True)
     entity_tags = Column(JSON, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
     is_outdated = Column(Boolean, default=False, nullable=False)
     
     document = relationship("UploadedDocument", back_populates="chunks")
@@ -462,7 +466,7 @@ class EmbeddingVector(Base):
     chunk_id = Column(Integer, ForeignKey("document_chunks.chunk_id"), nullable=False)
     embedding = Column(VECTOR(3072), nullable=False) # Stores native 3072-dim float arrays
     model_version = Column(String(50), nullable=False)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
     
     chunk = relationship("DocumentChunk", back_populates="embeddings")
 
@@ -473,7 +477,7 @@ class NodeEmbedding(Base):
     node_id = Column(Integer, ForeignKey("nodes.node_id", ondelete="CASCADE"), unique=True, nullable=False)
     embedding = Column(VECTOR(3072), nullable=False) # Stores native 3072-dim float arrays
     model_version = Column(String(50), nullable=False, default="gemini-embedding-2")
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
     
     node = relationship("Node", back_populates="node_embedding")
 
@@ -491,7 +495,7 @@ class ChatbotQuery(Base):
     retrieved_chunks = Column(JSON, nullable=True) # JSON array of chunk IDs
     response_time_ms = Column(Integer, nullable=True)
     is_navigational = Column(Boolean, default=False, nullable=False)
-    timestamp = Column(DateTime, default=datetime.datetime.utcnow)
+    timestamp = Column(DateTime, default=_utc_now_naive)
     
     user = relationship("User", back_populates="chatbot_queries")
     session = relationship("JWTSession")
@@ -503,7 +507,7 @@ class SpeechLanguage(Base):
     language_name = Column(String(100), nullable=False)
     is_default = Column(Boolean, default=False, nullable=False, index=True)
     is_active = Column(Boolean, default=True, nullable=False, index=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
 
 class SpeechAdaptationPhrase(Base):
     __tablename__ = "speech_adaptation_phrases"
@@ -513,8 +517,8 @@ class SpeechAdaptationPhrase(Base):
     language_category = Column(String(50), nullable=False, default="GENERAL", index=True)
     description = Column(String(255), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False, index=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
+    updated_at = Column(DateTime, default=_utc_now_naive, onupdate=_utc_now_naive)
 
 # ==========================================
 # Category 3: Infrastructure & Security Management
@@ -531,7 +535,7 @@ class Device(Base):
     callback_url = Column(String(500), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
     last_heartbeat = Column(DateTime, nullable=True)
-    installed_at = Column(DateTime, default=datetime.datetime.utcnow)
+    installed_at = Column(DateTime, default=_utc_now_naive)
     device_secret_ciphertext = Column(Text, nullable=True)
     credential_rotated_at = Column(DateTime, nullable=True)
     pairing_code_hash = Column(String(128), nullable=True, index=True)
@@ -579,8 +583,8 @@ class AccessGroup(Base):
     group_name = Column(String(100), unique=True, nullable=False)
     description = Column(Text, nullable=True)
     membership_rules = Column(JSON, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
+    updated_at = Column(DateTime, default=_utc_now_naive, onupdate=_utc_now_naive)
 
     roles = relationship("Role", secondary="access_group_roles")
     users = relationship("User", secondary="access_group_users")
@@ -641,7 +645,7 @@ class JWTSession(Base):
     session_id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False)
     token_hash = Column(String(512), nullable=False)
-    issued_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    issued_at = Column(DateTime, default=_utc_now_naive, nullable=False)
     expires_at = Column(DateTime, nullable=False)
     device_id = Column(String(100), ForeignKey("devices.device_id", ondelete="SET NULL"), nullable=True)
     is_revoked = Column(Boolean, default=False, nullable=False)
@@ -698,7 +702,7 @@ class AuthenticationLog(Base):
     reason = Column(String(255), nullable=True)
     spoofing_checked = Column(Boolean, default=True, nullable=False)
     spoofing_passed = Column(Boolean, nullable=True)
-    timestamp = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    timestamp = Column(DateTime, default=_utc_now_naive, nullable=False)
     image_path = Column(String(500), nullable=True)
     node_id = Column(Integer, ForeignKey("nodes.node_id", ondelete="SET NULL"), nullable=True)
     policy_version = Column(String(128), nullable=True)
@@ -737,7 +741,7 @@ class AdministratorAuditEvent(Base):
     correlation_id = Column(String(64), nullable=True)
     source_ip = Column(String(45), nullable=True)
     details = Column(JSON, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=_utc_now_naive, nullable=False)
 
 class SurveillanceLog(Base):
     __tablename__ = "surveillance_logs"
@@ -751,7 +755,7 @@ class SurveillanceLog(Base):
     matched_template = Column(String(50), nullable=True)
     face_count = Column(Integer, default=1, nullable=False)
     bbox = Column(JSON, nullable=True)
-    timestamp = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    timestamp = Column(DateTime, default=_utc_now_naive, nullable=False)
     image_path = Column(String(500), nullable=True)
     
     user = relationship("User")
@@ -787,7 +791,7 @@ class SurveillanceClip(Base):
     bookmark_note = Column(Text, nullable=True)
     bookmarked_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True)
     retention_expires_at = Column(DateTime, nullable=True, index=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=_utc_now_naive, nullable=False)
 
     device = relationship("Device")
     bookmarker = relationship("User", foreign_keys=[bookmarked_by])
@@ -837,7 +841,7 @@ class SurveillanceWatchlist(Base):
     severity = Column(Enum("MEDIUM", "HIGH", "CRITICAL"), default="HIGH", nullable=False)
     is_active = Column(Boolean, default=True, nullable=False, index=True)
     added_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=_utc_now_naive, nullable=False)
     expires_at = Column(DateTime, nullable=True)
 
     user = relationship("User", foreign_keys=[user_id])
@@ -883,7 +887,7 @@ class CourseEnrollment(Base):
     semester = Column(Integer, nullable=False) # e.g. 202607
     academic_year = Column(String(10), nullable=False) # e.g. '2025/2026'
     status = Column(Enum("ENROLLED", "WITHDRAWN", "COMPLETED", "FAILED"), default="ENROLLED", nullable=False)
-    enrolled_at = Column(DateTime, default=datetime.datetime.utcnow)
+    enrolled_at = Column(DateTime, default=_utc_now_naive)
     
     student = relationship("Student", back_populates="enrollments")
     course = relationship("Course", back_populates="enrollments")
@@ -908,7 +912,7 @@ class Timetable(Base):
     node_id = Column(Integer, ForeignKey("nodes.node_id"), nullable=False)
     semester = Column(Integer, nullable=False)
     academic_year = Column(String(10), nullable=False)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
     
     course = relationship("Course", back_populates="timetables")
     lecturer = relationship("Lecturer", back_populates="timetables")
@@ -933,7 +937,7 @@ class Appointment(Base):
     node_id = Column(Integer, ForeignKey("nodes.node_id"), nullable=True)
     status = Column(Enum("PENDING", "CONFIRMED", "CANCELLED", "COMPLETED"), default="PENDING", nullable=False)
     purpose = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utc_now_naive)
     host_email = Column(String(255), nullable=True)
     
     guest = relationship("User", foreign_keys=[guest_user_id], back_populates="appointments_guest")
@@ -957,7 +961,7 @@ class Notification(Base):
     status = Column(Enum("PENDING", "QUEUED", "RETRYING", "SENT", "FAILED", "SKIPPED"), default="PENDING", nullable=False)
     message_id = Column(String(255), nullable=True)
     delivery_error = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=True)
+    created_at = Column(DateTime, default=_utc_now_naive, nullable=True)
     appointment_id = Column(Integer, ForeignKey("appointments.appointment_id"), nullable=True)
     sent_at = Column(DateTime, nullable=True)
     attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
@@ -985,7 +989,7 @@ class KioskSession(Base):
     walking_speed = Column(Float, default=1.2, nullable=False)
     navigation_data = Column(Text, nullable=False)
     map_context = Column(Text, nullable=False)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=_utc_now_naive, nullable=False)
     expires_at = Column(DateTime, nullable=False, index=True)
 
 
@@ -1002,7 +1006,7 @@ class BiometricConsentRecord(Base):
     acknowledgements = Column(JSON, nullable=True)
     ip_address = Column(String(64), nullable=True)
     user_agent = Column(String(255), nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=_utc_now_naive, nullable=False)
 
     user = relationship("User", back_populates="biometric_consents")
 
@@ -1015,7 +1019,7 @@ class DeletedUser(Base):
     __tablename__ = "deleted_users"
     
     user_id = Column(Integer, primary_key=True)
-    deleted_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    deleted_at = Column(DateTime, default=_utc_now_naive, nullable=False)
 
 
 from sqlalchemy import event
@@ -1031,7 +1035,7 @@ def receive_after_delete(mapper, connection, target):
         if not exists:
             connection.execute(
                 text("INSERT INTO deleted_users (user_id, deleted_at) VALUES (:user_id, :deleted_at)"),
-                {"user_id": target.user_id, "deleted_at": datetime.datetime.utcnow()}
+                {"user_id": target.user_id, "deleted_at": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)}
             )
     except Exception as e:
         import logging

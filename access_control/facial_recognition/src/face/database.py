@@ -15,6 +15,7 @@ import numpy as np
 
 from .matching import FaceTemplate, count_templates_by_user
 from ...setup_sqlite import connect_edge_sqlite
+from shared.edge_common.sqlite_connection import EdgeSQLiteConnectionPool
 from ..utils.sync_key import generate_sync_key
 from ..access_policy import (
     AccessDecision,
@@ -58,6 +59,15 @@ class DeviceUserRepository:
         self._cached_templates: List[FaceTemplate] | None = None
         self._cache_stamp: tuple[int, int, int, int] | None = None
         self._cache_lock = threading.Lock()
+        self._pool = EdgeSQLiteConnectionPool(
+            self.db_path,
+            encryption_key=self.encryption_key,
+            foreign_keys=False,
+            wal_mode=False,
+            row_factory=sqlite3.Row,
+            create_parent=False,
+            require_exists=True,
+        )
 
     def invalidate_cache(self) -> None:
         with self._cache_lock:
@@ -65,14 +75,17 @@ class DeviceUserRepository:
             self._cache_stamp = None
 
     def _connect(self) -> sqlite3.Connection:
-        if not self.db_path.exists():
-            raise FileNotFoundError(f"SQLite database not found: {self.db_path}")
-        return connect_edge_sqlite(
-            self.db_path,
-            encryption_key=self.encryption_key,
-            foreign_keys=False,
-            row_factory=sqlite3.Row,
-        )
+        return self._pool.acquire()
+
+    def close(self) -> None:
+        """Close all pooled SQLite/SQLCipher handles."""
+        self._pool.close()
+
+    def __enter__(self) -> "DeviceUserRepository":
+        return self
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb) -> None:
+        self.close()
 
     def get_status(self) -> Dict[str, object]:
         conn = self._connect()

@@ -429,28 +429,10 @@ class YOLOXPersonDetector:
     def _nms(boxes: List[np.ndarray], iou_threshold: float = 0.45) -> List[np.ndarray]:
         if not boxes:
             return []
+        from shared.edge_common.nms import nms_boxes
+
         arr = np.array(boxes, dtype=np.float32)
-        x1, y1, x2, y2, scores = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
-        areas = (x2 - x1) * (y2 - y1)
-        order = scores.argsort()[::-1]
-
-        keep = []
-        while order.size > 0:
-            i = order[0]
-            keep.append(i)
-            xx1 = np.maximum(x1[i], x1[order[1:]])
-            yy1 = np.maximum(y1[i], y1[order[1:]])
-            xx2 = np.minimum(x2[i], x2[order[1:]])
-            yy2 = np.minimum(y2[i], y2[order[1:]])
-
-            w = np.maximum(0.0, xx2 - xx1)
-            h = np.maximum(0.0, yy2 - yy1)
-            inter = w * h
-            ovr = inter / (areas[i] + areas[order[1:]] - inter + 1e-6)
-
-            inds = np.where(ovr <= iou_threshold)[0]
-            order = order[inds + 1]
-
+        keep = nms_boxes(arr[:, :4], arr[:, 4], iou_threshold)
         return [arr[k] for k in keep]
 
     def detect(self, frame: np.ndarray) -> List[np.ndarray]:

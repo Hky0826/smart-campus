@@ -12,7 +12,7 @@ Enforces data-minimization rules on the self-hosted server:
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -60,7 +60,7 @@ def run_biometric_retention_purge(
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Execute (or preview via ``dry_run=True``) PDPA biometric retention cleanup."""
-    current = now or datetime.utcnow()
+    current = now or datetime.now(timezone.utc).replace(tzinfo=None)
     visitor_cutoff = current - timedelta(days=max(0, int(visitor_grace_days)))
     snapshot_cutoff = current - timedelta(days=max(1, int(snapshot_retention_days)))
     root = storage_root or settings.PRIVATE_STORAGE_ROOT

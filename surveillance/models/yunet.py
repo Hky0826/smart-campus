@@ -73,25 +73,11 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
 def _nms(faces: List[YuNetDetectedFace], iou_threshold: float = 0.3) -> List[YuNetDetectedFace]:
     if not faces:
         return []
+    from shared.edge_common.nms import nms_boxes
+
     boxes = np.array([f.bbox for f in faces], dtype=np.float32)
     scores = np.array([f.score for f in faces], dtype=np.float32)
-    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-    areas = (x2 - x1) * (y2 - y1)
-    order = scores.argsort()[::-1]
-    keep = []
-    while order.size > 0:
-        i = order[0]
-        keep.append(i)
-        xx1 = np.maximum(x1[i], x1[order[1:]])
-        yy1 = np.maximum(y1[i], y1[order[1:]])
-        xx2 = np.minimum(x2[i], x2[order[1:]])
-        yy2 = np.minimum(y2[i], y2[order[1:]])
-        w = np.maximum(0.0, xx2 - xx1)
-        h = np.maximum(0.0, yy2 - yy1)
-        inter = w * h
-        ovr = inter / (areas[i] + areas[order[1:]] - inter + 1e-6)
-        inds = np.where(ovr <= iou_threshold)[0]
-        order = order[inds + 1]
+    keep = nms_boxes(boxes, scores, iou_threshold)
     return [faces[k] for k in keep]
 
 

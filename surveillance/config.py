@@ -164,6 +164,12 @@ class SurveillanceConfig:
     # Input & Camera
     camera: str = os.getenv("SURVEILLANCE_CAMERA", os.getenv("EDGE_CAMERA", DEFAULT_CAMERA))
     database_path: Path = default_database_path()
+    database_encryption_key: str = field(
+        default_factory=lambda: os.getenv(
+            "SURVEILLANCE_DB_ENCRYPTION_KEY",
+            os.getenv("EDGE_DB_ENCRYPTION_KEY", ""),
+        )
+    )
 
     # Detection & Recognition thresholds
     person_detection_threshold: float = float(os.getenv("SURVEILLANCE_PERSON_DETECTION_THRESHOLD", "0.45"))
@@ -266,3 +272,11 @@ class SurveillanceConfig:
     recheck_stop_above_similarity: float = field(
         default_factory=lambda: float(os.getenv("SURVEILLANCE_RECHECK_STOP_ABOVE", "0.98"))
     )
+
+    def validate_security(self) -> None:
+        """Enforce production security invariants for surveillance deployments."""
+        if os.getenv("APP_ENV", "development").lower() == "production" and not self.database_encryption_key:
+            raise RuntimeError(
+                "SURVEILLANCE_DB_ENCRYPTION_KEY (or EDGE_DB_ENCRYPTION_KEY) must be configured in production "
+                "to encrypt biometric templates at rest"
+            )

@@ -35,7 +35,7 @@ import shutil
 import sys
 import textwrap
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -344,7 +344,7 @@ def _make_fake_jwt(user_id: int, db_session) -> tuple[str, int]:
     from app.models.models import JWTSession
     from RagChatbot.config import rag_settings
 
-    expire = datetime.utcnow() + timedelta(hours=2)
+    expire = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=2)
     payload = {
         "sub": str(user_id),
         "user_id": user_id,
@@ -357,7 +357,7 @@ def _make_fake_jwt(user_id: int, db_session) -> tuple[str, int]:
     session = JWTSession(
         user_id=user_id,
         token_hash=token_hash,
-        issued_at=datetime.utcnow(),
+        issued_at=datetime.now(timezone.utc).replace(tzinfo=None),
         expires_at=expire,
         device_id=None,
         is_revoked=False,

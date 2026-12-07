@@ -71,7 +71,7 @@ def log_chatbot_interaction(
         retrieved_chunks=retrieved_chunk_ids,  # JSON column: list of ints
         response_time_ms=response_time_ms,
         is_navigational=is_navigational,
-        timestamp=datetime.datetime.utcnow(),
+        timestamp=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
     )
 
     try:

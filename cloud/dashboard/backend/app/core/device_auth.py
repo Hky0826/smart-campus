@@ -7,7 +7,7 @@ import os
 import secrets
 import time
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 from fastapi import Depends, HTTPException, Request, status
@@ -91,10 +91,10 @@ async def require_signed_device_request(request: Request, db: Session = Depends(
     expected = sign_request(decrypt_device_secret(device.device_secret_ciphertext), request.method, request.url.path, request.url.query, timestamp, nonce, body)
     if not hmac.compare_digest(expected, signature):
         raise HTTPException(status_code=401, detail="Invalid device signature")
-    db.query(DeviceRequestNonce).filter(DeviceRequestNonce.expires_at < datetime.utcnow()).delete(synchronize_session=False)
+    db.query(DeviceRequestNonce).filter(DeviceRequestNonce.expires_at < datetime.now(timezone.utc).replace(tzinfo=None)).delete(synchronize_session=False)
     if db.query(DeviceRequestNonce).filter_by(device_id=device_id, nonce=nonce).first():
         raise HTTPException(status_code=401, detail="Replayed device request")
-    db.add(DeviceRequestNonce(device_id=device_id, nonce=nonce, expires_at=datetime.utcnow() + timedelta(seconds=MAX_CLOCK_SKEW_SECONDS)))
+    db.add(DeviceRequestNonce(device_id=device_id, nonce=nonce, expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=MAX_CLOCK_SKEW_SECONDS)))
     try:
         db.commit()
     except Exception:

@@ -240,7 +240,7 @@ def withdraw_biometric_consent(
         ip_address=ip_address,
         user_agent=user_agent,
     )
-    current_user.updated_at = datetime.datetime.utcnow()
+    current_user.updated_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
     record_audit(
         db,

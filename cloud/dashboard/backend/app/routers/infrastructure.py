@@ -41,39 +41,27 @@ from app.services.rbac_resolver import (
     resolve_all_node_policies,
 )
 
-try:
-    import sys as _sys, os as _os
-    _cloud_root = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), "..", "..", "..", ".."))
-    if _cloud_root not in _sys.path:
-        _sys.path.insert(0, _cloud_root)
-    from sync.cloud_to_edge.cloud_sync_service import (
-        push_sync_to_all_edges,
-        is_device_ws_connected,
-        push_rotate_secret_to_edge,
-        push_access_config_to_edge,
-        push_remote_unlock_to_edge,
-        push_door_mode_to_edge,
-        push_device_command_to_edge,
-    )
-except Exception:
-    try:
-        from cloud_sync_service import (
-            push_sync_to_all_edges,
-            is_device_ws_connected,
-            push_rotate_secret_to_edge,
-            push_access_config_to_edge,
-            push_remote_unlock_to_edge,
-            push_door_mode_to_edge,
-            push_device_command_to_edge,
-        )
-    except Exception:
-        push_sync_to_all_edges = None
-        is_device_ws_connected = None
-        push_rotate_secret_to_edge = None
-        push_access_config_to_edge = None
-        push_remote_unlock_to_edge = None
-        push_door_mode_to_edge = None
-        push_device_command_to_edge = None
+from app.core.time_utils import parse_campus_date_range
+from app.services.edge_sync import (
+    is_device_ws_connected,
+    push_access_config_to_edge,
+    push_device_command_to_edge,
+    push_door_mode_to_edge,
+    push_remote_unlock_to_edge,
+    push_rotate_secret_to_edge,
+    push_sync_to_all_edges,
+)
+
+def _user_full_name_expressions(db: Session):
+    bind = db.get_bind()
+    is_sqlite = bool(bind is not None and bind.dialect.name == "sqlite")
+    if is_sqlite:
+        full_name_expr = func.coalesce(User.given_name, "").op("||")(" ").op("||")(func.coalesce(User.family_name, ""))
+        rev_name_expr = func.coalesce(User.family_name, "").op("||")(" ").op("||")(func.coalesce(User.given_name, ""))
+    else:
+        full_name_expr = func.concat(func.coalesce(User.given_name, ""), " ", func.coalesce(User.family_name, ""))
+        rev_name_expr = func.concat(func.coalesce(User.family_name, ""), " ", func.coalesce(User.given_name, ""))
+    return full_name_expr, rev_name_expr
 
 router = APIRouter(prefix="/infra", tags=["Infrastructure & Access Control"])
 
@@ -216,7 +204,7 @@ def _probe_device(base_url: str) -> dict:
 def get_dashboard_stats(db: Session = Depends(get_db), current_admin=Depends(get_current_admin)):
     started = time.perf_counter()
     admin_type = current_admin.admin_type
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     online_cutoff = now - timedelta(minutes=5)
     since_24h = now - timedelta(hours=24)
 
@@ -320,7 +308,7 @@ def claim_device(
         raise HTTPException(status_code=400, detail="Invalid pairing code format")
 
     code_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     device = (
         db.query(Device)
         .filter(
@@ -401,7 +389,7 @@ def create_device(
         raise HTTPException(status_code=400, detail="Node ID does not exist")
     provisioned_secret = generate_device_secret()
     pairing_code = _generate_pairing_code()
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     pairing_expires_at = now + timedelta(minutes=PAIRING_CODE_TTL_MINUTES)
     device = Device(
         device_id=device_id,
@@ -448,7 +436,7 @@ def issue_device_pairing_code(
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
     pairing_code = _generate_pairing_code()
-    expires_at = datetime.utcnow() + timedelta(minutes=PAIRING_CODE_TTL_MINUTES)
+    expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=PAIRING_CODE_TTL_MINUTES)
     device.pairing_code_hash = _hash_pairing_code(pairing_code)
     device.pairing_expires_at = expires_at
     device.pairing_claimed_at = None
@@ -794,7 +782,7 @@ def rotate_device_credential(device_id: str, db: Session = Depends(get_db), curr
         raise HTTPException(status_code=404, detail="Device not found")
     secret = generate_device_secret()
     device.device_secret_ciphertext = encrypt_device_secret(secret)
-    device.credential_rotated_at = datetime.utcnow()
+    device.credential_rotated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
     pushed_over_ws = bool(push_rotate_secret_to_edge(device.device_id, secret)) if callable(push_rotate_secret_to_edge) else False
     return {
@@ -840,7 +828,7 @@ def record_heartbeat(device_id: str, db: Session = Depends(get_db), current_admi
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
 
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     ws_online = bool(is_device_ws_connected(device_id)) if callable(is_device_ws_connected) else False
     recent_inbound = bool(device.last_heartbeat and (now - device.last_heartbeat).total_seconds() <= 120)
     if ws_online or recent_inbound:
@@ -1179,7 +1167,7 @@ def create_auth_log(
         policy_version=log_in.policy_version,
         decision_reason=log_in.decision_reason,
         correlation_id=log_in.correlation_id,
-        timestamp=datetime.utcnow()
+        timestamp=datetime.now(timezone.utc).replace(tzinfo=None)
     )
     db.add(log)
     db.commit()
@@ -1192,7 +1180,7 @@ def create_auth_log(
 # ==========================================
 @router.get("/overview-exceptions")
 def get_overview_exceptions(db: Session = Depends(get_db), current_admin=Depends(get_current_admin)):
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     online_cutoff = now - timedelta(minutes=5)
     since_24h = now - timedelta(hours=24)
     expiry_cutoff = now + timedelta(hours=48)
@@ -1305,7 +1293,7 @@ def get_device_detail(device_id: str, db: Session = Depends(get_db), current_adm
     if not dev:
         raise HTTPException(status_code=404, detail="Device not found")
 
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     since_24h = now - timedelta(hours=24)
     online_cutoff = now - timedelta(minutes=5)
     is_online = bool(dev.is_active and dev.last_heartbeat and dev.last_heartbeat >= online_cutoff)
@@ -1712,14 +1700,7 @@ def list_auth_logs_paginated(
     term = (q or "").strip()
     if term:
         pat = f"%{term}%"
-        bind = db.get_bind()
-        is_sqlite = bool(bind is not None and bind.dialect.name == "sqlite")
-        if is_sqlite:
-            full_name_expr = func.coalesce(User.given_name, "").op("||")(" ").op("||")(func.coalesce(User.family_name, ""))
-            rev_name_expr = func.coalesce(User.family_name, "").op("||")(" ").op("||")(func.coalesce(User.given_name, ""))
-        else:
-            full_name_expr = func.concat(func.coalesce(User.given_name, ""), " ", func.coalesce(User.family_name, ""))
-            rev_name_expr = func.concat(func.coalesce(User.family_name, ""), " ", func.coalesce(User.given_name, ""))
+        full_name_expr, rev_name_expr = _user_full_name_expressions(db)
         search_clauses = [
             User.email.ilike(pat),
             User.given_name.ilike(pat),
@@ -1753,24 +1734,11 @@ def list_auth_logs_paginated(
                 UserRole.role_id == role_id,
             )
         )
-    if date_from:
-        try:
-            dt_from = datetime.fromisoformat(date_from)
-            if len(date_from) <= 10:
-                # Interpret YYYY-MM-DD in Malaysia Time (UTC+8) -> convert to UTC
-                dt_from = dt_from - timedelta(hours=8)
-            query = query.filter(AuthenticationLog.timestamp >= dt_from)
-        except ValueError:
-            pass
-    if date_to:
-        try:
-            dt_to = datetime.fromisoformat(date_to)
-            if len(date_to) <= 10:
-                # End of Malaysia day (UTC+8) -> convert to UTC
-                dt_to = dt_to + timedelta(days=1) - timedelta(hours=8)
-            query = query.filter(AuthenticationLog.timestamp <= dt_to)
-        except ValueError:
-            pass
+    dt_from, dt_to = parse_campus_date_range(date_from, date_to)
+    if dt_from is not None:
+        query = query.filter(AuthenticationLog.timestamp >= dt_from)
+    if dt_to is not None:
+        query = query.filter(AuthenticationLog.timestamp <= dt_to)
 
     total = query.count()
     total_pages = max(1, (total + page_size - 1) // page_size)
@@ -1837,14 +1805,7 @@ def list_surveillance_logs_paginated(
     term = (q or "").strip()
     if term:
         pat = f"%{term}%"
-        bind = db.get_bind()
-        is_sqlite = bool(bind is not None and bind.dialect.name == "sqlite")
-        if is_sqlite:
-            full_name_expr = func.coalesce(User.given_name, "").op("||")(" ").op("||")(func.coalesce(User.family_name, ""))
-            rev_name_expr = func.coalesce(User.family_name, "").op("||")(" ").op("||")(func.coalesce(User.given_name, ""))
-        else:
-            full_name_expr = func.concat(func.coalesce(User.given_name, ""), " ", func.coalesce(User.family_name, ""))
-            rev_name_expr = func.concat(func.coalesce(User.family_name, ""), " ", func.coalesce(User.given_name, ""))
+        full_name_expr, rev_name_expr = _user_full_name_expressions(db)
         search_clauses = [
             User.email.ilike(pat),
             User.given_name.ilike(pat),
@@ -1866,22 +1827,11 @@ def list_surveillance_logs_paginated(
         query = query.filter(SurveillanceLog.recognition_status == recognition_status.upper())
     if device_id:
         query = query.filter(SurveillanceLog.device_id == device_id)
-    if date_from:
-        try:
-            dt_from = datetime.fromisoformat(date_from)
-            if len(date_from) <= 10:
-                dt_from = dt_from - timedelta(hours=8)
-            query = query.filter(SurveillanceLog.timestamp >= dt_from)
-        except ValueError:
-            pass
-    if date_to:
-        try:
-            dt_to = datetime.fromisoformat(date_to)
-            if len(date_to) <= 10:
-                dt_to = dt_to + timedelta(days=1) - timedelta(hours=8)
-            query = query.filter(SurveillanceLog.timestamp <= dt_to)
-        except ValueError:
-            pass
+    dt_from, dt_to = parse_campus_date_range(date_from, date_to)
+    if dt_from is not None:
+        query = query.filter(SurveillanceLog.timestamp >= dt_from)
+    if dt_to is not None:
+        query = query.filter(SurveillanceLog.timestamp <= dt_to)
 
     total = query.count()
     total_pages = max(1, (total + page_size - 1) // page_size)
@@ -2012,7 +1962,7 @@ def export_auth_logs_csv(
 ):
     """Export filtered authentication logs as a CSV compliance report (max 10,000 rows)."""
     query = db.query(AuthenticationLog).options(
-        joinedload(AuthenticationLog.user).selectinload(User.roles).joinedload(UserRole.role),
+        joinedload(AuthenticationLog.user).selectinload(User.roles),
         joinedload(AuthenticationLog.device),
     )
     term = (q or "").strip()
@@ -2037,22 +1987,11 @@ def export_auth_logs_csv(
         )
     if device_id:
         query = query.filter(AuthenticationLog.device_id == device_id)
-    if date_from:
-        try:
-            dt_from = datetime.fromisoformat(date_from)
-            if len(date_from) <= 10:
-                dt_from = dt_from - timedelta(hours=8)
-            query = query.filter(AuthenticationLog.timestamp >= dt_from)
-        except ValueError:
-            pass
-    if date_to:
-        try:
-            dt_to = datetime.fromisoformat(date_to)
-            if len(date_to) <= 10:
-                dt_to = dt_to + timedelta(days=1) - timedelta(hours=8)
-            query = query.filter(AuthenticationLog.timestamp <= dt_to)
-        except ValueError:
-            pass
+    dt_from, dt_to = parse_campus_date_range(date_from, date_to)
+    if dt_from is not None:
+        query = query.filter(AuthenticationLog.timestamp >= dt_from)
+    if dt_to is not None:
+        query = query.filter(AuthenticationLog.timestamp <= dt_to)
 
     logs = query.order_by(AuthenticationLog.timestamp.desc()).limit(10000).all()
     _record_door_audit(
@@ -2153,7 +2092,7 @@ def get_emergency_muster_roll_call(
     current_admin=Depends(verify_system_admin),
 ):
     """Emergency Muster Roll-Call: list active users last seen inside campus buildings within `since_hours`."""
-    cutoff = datetime.utcnow() - timedelta(hours=since_hours)
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=since_hours)
     query = (
         db.query(User)
         .options(

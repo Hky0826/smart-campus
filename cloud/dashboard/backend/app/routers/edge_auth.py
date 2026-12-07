@@ -26,7 +26,7 @@ import logging
 import json
 import math
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import jwt as pyjwt
@@ -105,7 +105,7 @@ def create_face_challenge(
         challenge_id=challenge_id,
         device_id=device.device_id,
         user_id=user_id,
-        expires_at=datetime.utcnow() + timedelta(seconds=60),
+        expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=60),
     )
     db.add(challenge)
     db.commit()
@@ -160,7 +160,7 @@ def issue_edge_token(
         user_id=user.user_id,
         used_at=None,
     ).first()
-    if not challenge or challenge.expires_at < datetime.utcnow():
+    if not challenge or challenge.expires_at < datetime.now(timezone.utc).replace(tzinfo=None):
         raise HTTPException(status_code=401, detail="Face-auth challenge is invalid or expired")
     assertion = body.assertion
     pad_score = _validated_pad_score(assertion.get("pad_score"))
@@ -174,7 +174,7 @@ def issue_edge_token(
         raise HTTPException(status_code=401, detail="Successful face match and liveness are required")
     if not verify_assertion_signature(decrypt_device_secret(device.device_secret_ciphertext), assertion, body.assertion_signature):
         raise HTTPException(status_code=401, detail="Invalid face-auth assertion")
-    consumed_at = datetime.utcnow()
+    consumed_at = datetime.now(timezone.utc).replace(tzinfo=None)
     consumed = db.execute(
         update(FaceAuthChallenge)
         .where(
@@ -197,7 +197,7 @@ def issue_edge_token(
         raise HTTPException(status_code=401, detail="Face-auth challenge is invalid, expired, or already used")
 
     # ── Create JWT ────────────────────────────────────────────────────────────
-    expire = datetime.utcnow() + timedelta(minutes=_TOKEN_EXPIRE_MINUTES)
+    expire = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=_TOKEN_EXPIRE_MINUTES)
     session_uuid = secrets.token_hex(32)
     jti = secrets.token_hex(32)
     token_payload = {
@@ -206,7 +206,7 @@ def issue_edge_token(
         "email": user.email,
         "device_id": body.device_id,
         "exp": expire,
-        "iat": datetime.utcnow(),
+        "iat": datetime.now(timezone.utc).replace(tzinfo=None),
         "jti": jti,
         "session_id": session_uuid,
         "principal_type": "USER",
@@ -223,7 +223,7 @@ def issue_edge_token(
     session = JWTSession(
         user_id=user.user_id,
         token_hash=token_hash,
-        issued_at=datetime.utcnow(),
+        issued_at=datetime.now(timezone.utc).replace(tzinfo=None),
         expires_at=expire,
         device_id=body.device_id,
         is_revoked=False,

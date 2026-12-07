@@ -183,7 +183,7 @@ def record_consent_grant(
         acknowledgements={key: True for key in required_keys},
         ip_address=(ip_address or "")[:64] or None,
         user_agent=(user_agent or "")[:255] or None,
-        created_at=datetime.datetime.utcnow(),
+        created_at=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
     )
     db.add(record)
     db.flush()
@@ -206,7 +206,7 @@ def record_consent_withdrawal(
         acknowledgements={},
         ip_address=(ip_address or "")[:64] or None,
         user_agent=(user_agent or "")[:255] or None,
-        created_at=datetime.datetime.utcnow(),
+        created_at=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
     )
     db.add(record)
     db.flush()

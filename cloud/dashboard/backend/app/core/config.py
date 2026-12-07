@@ -49,6 +49,7 @@ class Settings:
     MAX_SURVEILLANCE_CLIP_BYTES: int = int(os.getenv("MAX_SURVEILLANCE_CLIP_BYTES", str(100 * 1024 * 1024)))
     EDGE_ACCESS_PAD_THRESHOLD: float = float(os.getenv("EDGE_ACCESS_PAD_THRESHOLD", "0.75"))
     APP_ENV: str = os.getenv("APP_ENV", "development").lower()
+    CAMPUS_TIMEZONE: str = os.getenv("CAMPUS_TIMEZONE", os.getenv("RAG_CAMPUS_TIMEZONE", "Asia/Kuala_Lumpur")).strip() or "Asia/Kuala_Lumpur"
     DASHBOARD_ORIGINS: tuple[str, ...] = tuple(
         origin.strip() for origin in os.getenv("DASHBOARD_ORIGINS", "http://127.0.0.1:5173").split(",") if origin.strip()
     )
@@ -84,15 +85,21 @@ class Settings:
     def GOOGLE_SSO_ENABLED(self) -> bool:
         return bool(self.GOOGLE_CLIENT_ID and self.GOOGLE_CLIENT_SECRET)
 
-    def validate_security(self) -> None:
-        if not math.isfinite(self.EDGE_ACCESS_PAD_THRESHOLD) or not 0.0 < self.EDGE_ACCESS_PAD_THRESHOLD <= 1.0:
-            raise RuntimeError("EDGE_ACCESS_PAD_THRESHOLD must be greater than 0 and no more than 1")
+    def validate_jwt_config(self) -> None:
         secret = self.JWT_SECRET.strip()
         weak_values = {"", "secret", "change-me", "changeme", "password", "jwt_secret"}
         if secret.lower() in weak_values or len(secret) < 32:
             raise RuntimeError("JWT_SECRET must be provided externally and contain at least 32 non-default characters")
         if self.JWT_ALGORITHM not in {"HS256", "HS384", "HS512"}:
             raise RuntimeError("Only HMAC JWT algorithms configured by the deployment are supported")
+
+    def ensure_storage_dirs(self) -> None:
+        self.PRIVATE_STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
+
+    def validate_security(self) -> None:
+        if not math.isfinite(self.EDGE_ACCESS_PAD_THRESHOLD) or not 0.0 < self.EDGE_ACCESS_PAD_THRESHOLD <= 1.0:
+            raise RuntimeError("EDGE_ACCESS_PAD_THRESHOLD must be greater than 0 and no more than 1")
+        self.validate_jwt_config()
         if self.APP_ENV == "production" and not self.DEVICE_CREDENTIAL_KEY:
             raise RuntimeError("DEVICE_CREDENTIAL_KEY must be provided by production secret storage")
         if self.APP_ENV == "production" and not self.RATE_LIMIT_REDIS_URL:
@@ -101,7 +108,6 @@ class Settings:
             raise RuntimeError("Production requires a least-privilege database account with a password")
         if self.APP_ENV == "production" and not self.COOKIE_SECURE:
             raise RuntimeError("COOKIE_SECURE must be enabled in production")
-        self.PRIVATE_STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
 
 settings = Settings()
 

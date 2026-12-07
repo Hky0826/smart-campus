@@ -29,6 +29,8 @@ from .utils.sync_key import generate_sync_key
 from .device_signing import signed_headers, validate_cloud_url
 
 
+from shared.edge_common.sqlite_connection import EdgeSQLiteConnectionPool
+
 logger = logging.getLogger(__name__)
 DEFAULT_EMBEDDING_MODEL = "openvc_sface"
 
@@ -43,19 +45,29 @@ class SQLiteEdgeDB:
         self._last_sync_timestamp: Optional[str] = None
         self._pending_sync_timestamp: Optional[str] = None
         self._pending_policy_metadata: Optional[Dict[str, Any]] = None
-        self.initialize_schema()
-
-    def _get_connection(self, *, wal_mode: bool = False) -> sqlite3.Connection:
-        if str(self.db_path) != ":memory:":
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        return connect_edge_sqlite(
+        self._pool = EdgeSQLiteConnectionPool(
             self.db_path,
             encryption_key=self.encryption_key,
             foreign_keys=True,
-            wal_mode=wal_mode,
+            wal_mode=True,
             busy_timeout_ms=5000,
             row_factory=None,
+            create_parent=True,
         )
+        self.initialize_schema()
+
+    def _get_connection(self, *, wal_mode: bool = False) -> sqlite3.Connection:
+        return self._pool.acquire(wal_mode=wal_mode)
+
+    def close(self) -> None:
+        """Close all pooled SQLite/SQLCipher handles."""
+        self._pool.close()
+
+    def __enter__(self) -> "SQLiteEdgeDB":
+        return self
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb) -> None:
+        self.close()
 
     def initialize_schema(self) -> None:
         with self.lock:
@@ -925,7 +937,7 @@ class SQLiteEdgeDB:
             conn = self._get_connection()
             cursor = conn.cursor()
             try:
-                ts = timestamp.isoformat() if hasattr(timestamp, "isoformat") else str(timestamp or datetime.datetime.utcnow().isoformat())
+                ts = timestamp.isoformat() if hasattr(timestamp, "isoformat") else str(timestamp or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat())
                 bbox_value = bbox if isinstance(bbox, str) or bbox is None else json.dumps(bbox)
                 cursor.execute(
                     """
@@ -1420,7 +1432,7 @@ class UpstreamSyncClient:
             pending_logs = self.db.count_unsynced_logs()
             last_sync_at = self.db.get_last_sync_timestamp()
         except Exception:
-            pass
+            logger.debug("Could not gather local DB metrics for heartbeat", exc_info=True)
         payload = {
             "device_id": self.device_id,
             "device_name": self.device_name,
@@ -1469,7 +1481,7 @@ class UpstreamSyncClient:
             try:
                 self.db.prune_offline_outbox()
             except Exception:
-                pass
+                logger.warning("Failed to prune offline outbox during replay loop", exc_info=True)
             self._stop_event.wait(self.log_push_interval)
 
     def replay_pending_logs(self) -> None:

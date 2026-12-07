@@ -299,7 +299,7 @@ def _render_host_email(payload: dict) -> tuple[str, str]:
     dest_lbl = rs.get("destination_label") or payload.get("destination_node") or "Destination"
     walk_time = _format_walking_time(rs.get("estimated_time_seconds"))
     dist_str = f"{float(rs.get('total_distance_m') or 0):.2f} metres"
-    now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    now_str = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M UTC")
 
     if event_type == "emergency_alert":
         subject = f"Campus Emergency Alert: {visitor_name}"
@@ -428,7 +428,7 @@ def process_notification_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
         if result.get("success"):
             rec.status = "SENT"
-            rec.sent_at = datetime.datetime.utcnow()
+            rec.sent_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
             rec.delivery_error = None
             if result.get("previewUrl"):
                 rec.body = f"{rec.body}\n\nPreview Link: {result['previewUrl']}"
@@ -591,7 +591,7 @@ def build_and_dispatch_notifications(
     return {
         "message_id": host_msg_id,
         "status": "QUEUED",
-        "published_at": datetime.datetime.utcnow().isoformat() + "Z",
+        "published_at": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat() + "Z",
         "target_host_id": resolved_host.user_id if resolved_host else None,
         "host": {"message_id": host_msg_id, "status": "QUEUED"} if host_payload else None,
         "visitor": {

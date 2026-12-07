@@ -324,7 +324,7 @@ def evaluate_membership_rules(
         needs_course = any("course_id" in r or "semester" in r for r in parsed)
         active_enrollments_by_student = _load_active_enrollments_by_student(db) if needs_course else {}
 
-    now_utc = _naive_utc(now) or dt.datetime.utcnow()
+    now_utc = _naive_utc(now) or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     matched: Set[int] = set()
     for user in users_cache:
         for rule in parsed:
@@ -664,7 +664,7 @@ def _load_group_memberships_detailed(
 
     if any_rules:
         idx = _build_fast_user_index(db, include_courses=any_course_rules)
-        now_utc = dt.datetime.utcnow()
+        now_utc = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         for gid, parsed in parsed_by_group.items():
             matched: Set[int] = set()
             for rule in parsed:

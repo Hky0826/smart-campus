@@ -10,16 +10,7 @@ from app.core.security import verify_system_admin
 from app.models.models import Building, Floorplan, Node, Edge, Faculty, Programme, Department, Staff, Student
 from app.schemas import schemas
 
-try:
-    _cloud_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
-    if _cloud_root not in sys.path:
-        sys.path.insert(0, _cloud_root)
-    from sync.cloud_to_edge.cloud_sync_service import push_sync_to_all_edges
-except Exception:
-    try:
-        from cloud_sync_service import push_sync_to_all_edges
-    except Exception:
-        push_sync_to_all_edges = None
+from app.services.edge_sync import push_sync_to_all_edges
 
 router = APIRouter(prefix="/refs", tags=["Structural Reference Tables"])
 

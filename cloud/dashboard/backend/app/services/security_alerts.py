@@ -244,7 +244,7 @@ class SecurityAlertManager:
         from app.models.models import Device
 
         emitted: list[SecurityAlert] = []
-        cutoff = datetime.utcnow() - timedelta(seconds=offline_threshold_seconds)
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=offline_threshold_seconds)
         stale_devices = (
             db.query(Device)
             .filter(

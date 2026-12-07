@@ -113,7 +113,7 @@ def claim_surveillance_device(
         except ValueError:
             raise
         except Exception:
-            pass
+            logger.debug("Could not gather local surveillance DB metrics for heartbeat", exc_info=True)
 
     device_id = str(claimed["device_id"])
     device_secret = str(claimed["device_secret"])
@@ -424,7 +424,7 @@ class UpstreamSyncClient:
             pending_logs = len(self.repository.get_unsynced_surveillance_logs())
             last_sync_at = self.repository.get_last_sync_timestamp()
         except Exception:
-            pass
+            logger.debug("Could not gather local surveillance DB metrics for heartbeat", exc_info=True)
         payload = {
             "device_id": self.device_id,
             "device_name": self.device_name,
@@ -706,7 +706,8 @@ class SurveillanceWebSocketClient:
     def _run_loop(self) -> None:
         try:
             from websockets.sync.client import connect as ws_connect
-        except Exception:
+        except ImportError:
+            logger.warning("websockets package not installed; surveillance WebSocket control channel disabled")
             return
         backoff = 1.0
         while not self._stop_event.is_set():

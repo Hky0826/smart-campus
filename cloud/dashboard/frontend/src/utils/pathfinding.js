@@ -2,6 +2,77 @@
  * A* Pathfinding and Geometry Utilities for Campus Navigation System
  */
 
+const ASTAR_DIRECTIONS = [
+  { dx: 1, dy: 0, cost: 1 },
+  { dx: -1, dy: 0, cost: 1 },
+  { dx: 0, dy: 1, cost: 1 },
+  { dx: 0, dy: -1, cost: 1 },
+  { dx: 1, dy: 1, cost: Math.SQRT2 },
+  { dx: -1, dy: 1, cost: Math.SQRT2 },
+  { dx: 1, dy: -1, cost: Math.SQRT2 },
+  { dx: -1, dy: -1, cost: Math.SQRT2 },
+];
+
+class MinHeap {
+  constructor() {
+    this.items = [];
+  }
+
+  get size() {
+    return this.items.length;
+  }
+
+  push(node) {
+    this.items.push(node);
+    this._bubbleUp(this.items.length - 1);
+  }
+
+  pop() {
+    if (this.items.length === 0) return null;
+    const top = this.items[0];
+    const last = this.items.pop();
+    if (this.items.length > 0) {
+      this.items[0] = last;
+      this._sinkDown(0);
+    }
+    return top;
+  }
+
+  update(node) {
+    const idx = this.items.indexOf(node);
+    if (idx !== -1) {
+      this._bubbleUp(idx);
+    }
+  }
+
+  _bubbleUp(idx) {
+    while (idx > 0) {
+      const parentIdx = (idx - 1) >> 1;
+      if (this.items[idx].f >= this.items[parentIdx].f) break;
+      const tmp = this.items[idx];
+      this.items[idx] = this.items[parentIdx];
+      this.items[parentIdx] = tmp;
+      idx = parentIdx;
+    }
+  }
+
+  _sinkDown(idx) {
+    const n = this.items.length;
+    while (true) {
+      const left = (idx << 1) + 1;
+      const right = left + 1;
+      let smallest = idx;
+      if (left < n && this.items[left].f < this.items[smallest].f) smallest = left;
+      if (right < n && this.items[right].f < this.items[smallest].f) smallest = right;
+      if (smallest === idx) break;
+      const tmp = this.items[idx];
+      this.items[idx] = this.items[smallest];
+      this.items[smallest] = tmp;
+      idx = smallest;
+    }
+  }
+}
+
 /**
  * Finds the shortest path between startPt and endPt on a 2D wall mask grid using A* search.
  * @param {Object} startPt - Start coordinate {x, y} in pixels.
@@ -41,7 +112,7 @@ export function findAStarPath(startPt, endPt, grid, scale) {
     }
   }
 
-  const openSet = [];
+  const openSet = new MinHeap();
   const closedSet = new Set();
 
   const startNode = {
@@ -64,11 +135,10 @@ export function findAStarPath(startPt, endPt, grid, scale) {
   let iterations = 0;
   const MAX_ITERATIONS = 5000; // Prevent freeze on huge searches
 
-  while (openSet.length > 0 && iterations < MAX_ITERATIONS) {
+  while (openSet.size > 0 && iterations < MAX_ITERATIONS) {
     iterations++;
-    // Find node with lowest f
-    openSet.sort((a, b) => a.f - b.f);
-    const current = openSet.shift();
+    // Pop node with lowest f in O(log N) via binary min-heap
+    const current = openSet.pop();
     const currentHash = getHash(current.x, current.y);
     openSetMap.delete(currentHash);
 
@@ -96,19 +166,7 @@ export function findAStarPath(startPt, endPt, grid, scale) {
 
     closedSet.add(currentHash);
 
-    // 8-way neighbors
-    const directions = [
-      { dx: 1, dy: 0, cost: 1 },
-      { dx: -1, dy: 0, cost: 1 },
-      { dx: 0, dy: 1, cost: 1 },
-      { dx: 0, dy: -1, cost: 1 },
-      { dx: 1, dy: 1, cost: Math.SQRT2 },
-      { dx: -1, dy: 1, cost: Math.SQRT2 },
-      { dx: 1, dy: -1, cost: Math.SQRT2 },
-      { dx: -1, dy: -1, cost: Math.SQRT2 }
-    ];
-
-    for (const dir of directions) {
+    for (const dir of ASTAR_DIRECTIONS) {
       const nx = current.x + dir.dx;
       const ny = current.y + dir.dy;
 
@@ -144,6 +202,7 @@ export function findAStarPath(startPt, endPt, grid, scale) {
           neighborNode.g = tentativeG;
           neighborNode.f = neighborNode.g + neighborNode.h;
           neighborNode.parent = current;
+          openSet.update(neighborNode);
         }
       }
     }

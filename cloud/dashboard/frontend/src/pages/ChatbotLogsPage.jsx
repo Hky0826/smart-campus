@@ -1,39 +1,16 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Search, X } from 'lucide-react';
 import { cloudApi, formatDateTime } from '../lib/cloudApi';
+import { usePaginatedQueryParams } from '../hooks/useQueryParams';
 import { DataTable } from '../components/ui/DataTable';
 import { StatusBadge } from '../components/ui/StatusBadge';
 
 export function ChatbotLogsPage() {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10));
-  const pageSize = [10, 25, 50, 100].includes(parseInt(searchParams.get('page_size') || '25', 10))
-    ? parseInt(searchParams.get('page_size') || '25', 10)
-    : 25;
-  const qParam = searchParams.get('q') || '';
+  const { searchParams, page, pageSize, qParam, searchInput, setSearchInput, updateParams } =
+    usePaginatedQueryParams();
   const navFilter = searchParams.get('nav') || 'ALL';
-
-  const [searchInput, setSearchInput] = useState(qParam);
   const [inspectRow, setInspectRow] = useState(null);
-
-  const updateParams = (patch, resetPage = true) => {
-    const next = new URLSearchParams(searchParams);
-    Object.entries(patch).forEach(([k, v]) => {
-      if (!v || v === 'ALL') next.delete(k);
-      else next.set(k, String(v));
-    });
-    if (resetPage) next.set('page', '1');
-    setSearchParams(next, { replace: true });
-  };
-
-  useEffect(() => {
-    const t = setTimeout(() => {
-      if (searchInput.trim() !== qParam) updateParams({ q: searchInput.trim() });
-    }, 250);
-    return () => clearTimeout(t);
-  }, [searchInput]);
 
   const { data, isLoading } = useQuery({
     queryKey: ['chatbot-queries-paginated', { page, pageSize, qParam, navFilter }],

@@ -8,7 +8,7 @@ from typing import Optional
 
 import jwt as pyjwt
 from fastapi import HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from RagChatbot.config import rag_settings
 from RagChatbot.personalisation.schemas import AuthenticatedChatContext
@@ -23,8 +23,8 @@ def _decode_jwt(token: str) -> dict:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication token.") from exc
 
 
-def resolve_user_session(token: str, db: Session) -> tuple[dict, int, object]:
-    """Resolve edge and dashboard JWTs through one user/session check."""
+def _resolve_user_session_with_user(token: str, db: Session, *, load_profiles: bool = False) -> tuple[dict, int, object, object]:
+    """Resolve edge and dashboard JWTs through one user/session check, returning the active User."""
     from app.models.models import Admin, JWTSession, User
 
     payload = _decode_jwt(token)
@@ -45,16 +45,37 @@ def resolve_user_session(token: str, db: Session) -> tuple[dict, int, object]:
     if not jti or not session_uuid or not payload.get("iat") or not payload.get("principal_type"):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token is missing standardized session claims.")
     session = db.query(JWTSession).filter_by(jti=jti, session_uuid=session_uuid, is_revoked=False).first()
-    now_utc = dt.datetime.utcnow()
+    now_utc = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     if not session:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session not found or has been revoked.")
     if session.expires_at and session.expires_at.replace(tzinfo=None) < now_utc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has expired. Please re-authenticate.")
     if int(session.user_id) != user_id or session.principal_type not in {"USER", "ADMIN"}:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication session does not match the token user.")
-    if not db.query(User).filter_by(user_id=user_id, is_active=True).first():
+
+    user_query = db.query(User)
+    if load_profiles and hasattr(user_query, "options"):
+        user_query = user_query.options(
+            selectinload(User.roles),
+            joinedload(User.student),
+            joinedload(User.lecturer),
+            joinedload(User.staff),
+            joinedload(User.visitor),
+            joinedload(User.admin),
+        )
+    user = user_query.filter_by(user_id=user_id, is_active=True).first()
+    if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User is inactive or unavailable. Please re-authenticate.")
+    return payload, user_id, session, user
+
+
+def resolve_user_session(token: str, db: Session) -> tuple[dict, int, object]:
+    """Resolve edge and dashboard JWTs through one user/session check."""
+    payload, user_id, session, _user = _resolve_user_session_with_user(token, db, load_profiles=False)
     return payload, user_id, session
+
+
+_DEFAULT_RESOLVE_USER_SESSION = resolve_user_session
 
 
 def resolve_auth_context(
@@ -73,11 +94,30 @@ def resolve_auth_context(
             reason="anonymous",
         )
     from app.models.models import Device, User
-    payload, user_id, session = resolve_user_session(token, db)
+    # If resolve_user_session has not been monkeypatched in tests, load User+profiles
+    # in one eager query instead of querying User twice.
+    if resolve_user_session is _DEFAULT_RESOLVE_USER_SESSION:
+        payload, user_id, session, user = _resolve_user_session_with_user(token, db, load_profiles=True)
+    else:
+        payload, user_id, session = resolve_user_session(token, db)
+        user_query = db.query(User)
+        if hasattr(user_query, "options"):
+            user_query = user_query.options(
+                selectinload(User.roles),
+                joinedload(User.student),
+                joinedload(User.lecturer),
+                joinedload(User.staff),
+                joinedload(User.visitor),
+                joinedload(User.admin),
+            )
+        user = user_query.filter_by(user_id=user_id, is_active=True).first()
     trusted_device = None
     if session.device_id:
+        device_query = db.query(Device)
+        if hasattr(device_query, "options"):
+            device_query = device_query.options(joinedload(Device.node))
         trusted_device = (
-            db.query(Device)
+            device_query
             .filter(Device.device_id == session.device_id, Device.is_active.is_(True))
             .first()
         )
@@ -86,7 +126,6 @@ def resolve_auth_context(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Request device_id does not match the authenticated session device.",
         )
-    user = db.query(User).filter_by(user_id=user_id, is_active=True).first()
     role_names = {str(role.role_name).upper() for role in (user.roles or [])}
 
     # A linked identity profile is also an authoritative indication of the

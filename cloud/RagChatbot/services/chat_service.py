@@ -588,26 +588,9 @@ def _load_recent_chat_history(
     falling back to database query by session_id if client_history is not provided.
     """
     if client_history and len(client_history) > 0:
-        history: list[dict[str, str]] = []
-        for turn in client_history[-limit:]:
-            u, a = None, None
-            if isinstance(turn, dict):
-                u = turn.get("user")
-                a = turn.get("assistant")
-                if not u and not a and "role" in turn:
-                    role = str(turn.get("role", "")).lower()
-                    content = str(turn.get("content", "")).strip()
-                    if role in ("user", "human"):
-                        u = content
-                    elif role in ("assistant", "model", "bot"):
-                        a = content
-            else:
-                u = getattr(turn, "user", None)
-                a = getattr(turn, "assistant", None)
-            u_str = str(u or "").strip()
-            a_str = str(a or "").strip()
-            if u_str or a_str:
-                history.append({"user": u_str, "assistant": a_str})
+        from RagChatbot.utils.history import normalize_chat_history
+
+        history = normalize_chat_history(client_history, max_turns=limit)
         if history:
             return history
 
@@ -1675,14 +1658,9 @@ def process_chat_stream(
 
 def _has_relevant_protected_chunks(query_embedding: List[float], db: Session) -> bool:
     """Return True when protected chunks match an anonymous visitor query."""
-    protected_chunks = retrieve_chunks(
-        query_embedding=query_embedding,
-        allowed_access_levels=PROTECTED_ACCESS_LEVELS,
-        db=db,
-        top_k_retrieval=3,
-        top_k_context=1,
-    )
-    return bool(protected_chunks)
+    from RagChatbot.retrieval.guards import has_relevant_protected_chunks
+
+    return has_relevant_protected_chunks(query_embedding, db)
 
 
 def process_public_smoke_chat(

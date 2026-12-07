@@ -183,6 +183,9 @@ def migrate_legacy_schema(cursor: sqlite3.Cursor) -> None:
         )
 
 
+from shared.edge_common.sqlite_connection import open_edge_sqlite
+
+
 def connect_edge_sqlite(
     db_path: str | Path,
     encryption_key: str = "",
@@ -194,32 +197,15 @@ def connect_edge_sqlite(
     row_factory: Optional[object] = sqlite3.Row,
 ) -> sqlite3.Connection:
     """Open an edge SQLite or SQLCipher connection with consistent eMMC-friendly pragmas."""
-    resolved_path = Path(db_path)
-    resolved_key = encryption_key or os.getenv("EDGE_DB_ENCRYPTION_KEY", "")
-    if resolved_key:
-        try:
-            from pysqlcipher3 import dbapi2 as encrypted_sqlite
-        except ImportError as exc:
-            raise RuntimeError("pysqlcipher3 is required when EDGE_DB_ENCRYPTION_KEY is configured") from exc
-        conn = encrypted_sqlite.connect(str(resolved_path))
-        escaped_key = resolved_key.replace("'", "''")
-        conn.execute(f"PRAGMA key = '{escaped_key}'")
-    else:
-        conn = sqlite3.connect(str(resolved_path))
-
-    if row_factory is not None:
-        conn.row_factory = row_factory
-    conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
-    if wal_mode:
-        conn.execute("PRAGMA journal_mode = WAL")
-    sync_mode = str(synchronous or "NORMAL").strip().upper()
-    if sync_mode not in {"OFF", "NORMAL", "FULL", "EXTRA"}:
-        sync_mode = "NORMAL"
-    conn.execute(f"PRAGMA synchronous = {sync_mode}")
-    conn.execute("PRAGMA temp_store = MEMORY")
-    if foreign_keys:
-        conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    return open_edge_sqlite(
+        db_path,
+        encryption_key=encryption_key,
+        foreign_keys=foreign_keys,
+        wal_mode=wal_mode,
+        synchronous=synchronous,
+        busy_timeout_ms=busy_timeout_ms,
+        row_factory=row_factory,
+    )
 
 
 def initialize_sqlite_database(db_path: Optional[str | Path] = None) -> Path:

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Eye, RefreshCw, ScanFace, Search } from 'lucide-react';
 import { cloudApi } from '../lib/cloudApi';
+import { usePaginatedQueryParams } from '../hooks/useQueryParams';
 import { useAuthSession } from '../providers/AuthProvider';
 import { useToast } from '../providers/ToastProvider';
 import { DataTable } from '../components/ui/DataTable';
@@ -11,41 +12,19 @@ import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { FaceEnrollModal } from '../components/users/FaceEnrollModal';
 
 export function FaceIdPage() {
-  const [searchParams, setSearchParams] = useSearchParams();
+  const { searchParams, page, pageSize, qParam, searchInput, setSearchInput, updateParams } =
+    usePaginatedQueryParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { admin } = useAuthSession();
   const toast = useToast();
 
-  const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10));
-  const pageSize = [10, 25, 50, 100].includes(parseInt(searchParams.get('page_size') || '25', 10))
-    ? parseInt(searchParams.get('page_size') || '25', 10)
-    : 25;
-  const qParam = searchParams.get('q') || '';
   const faceStatus = searchParams.get('face_status') || 'ALL';
   const roleId = searchParams.get('role_id') || 'ALL';
 
-  const [searchInput, setSearchInput] = useState(qParam);
   const [faceUser, setFaceUser] = useState(null);
   const [reembedOpen, setReembedOpen] = useState(false);
   const [reembedding, setReembedding] = useState(false);
-
-  const updateParams = (patch, resetPage = true) => {
-    const next = new URLSearchParams(searchParams);
-    Object.entries(patch).forEach(([k, v]) => {
-      if (!v || v === 'ALL') next.delete(k);
-      else next.set(k, String(v));
-    });
-    if (resetPage) next.set('page', '1');
-    setSearchParams(next, { replace: true });
-  };
-
-  useEffect(() => {
-    const t = setTimeout(() => {
-      if (searchInput.trim() !== qParam) updateParams({ q: searchInput.trim() });
-    }, 250);
-    return () => clearTimeout(t);
-  }, [searchInput]);
 
   const { data: roles = [] } = useQuery({
     queryKey: ['roles'],

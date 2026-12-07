@@ -309,7 +309,7 @@ class SQLAlchemyUpstreamHandler(AbstractUpstreamHandler):
         ext = os.path.splitext(log.image_filename or "")[1].lower()
         if ext not in {".jpg", ".jpeg", ".png"}:
             ext = ".jpg"
-        object_key = f"{datetime.datetime.utcnow():%Y%m%d}/{sync_key}{ext}"
+        object_key = f"{datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):%Y%m%d}/{sync_key}{ext}"
         file_path = private_path("auth_logs", object_key)
         file_path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = file_path.with_name(f".{file_path.name}.{secrets.token_hex(6)}.tmp")
@@ -342,7 +342,7 @@ class SQLAlchemyUpstreamHandler(AbstractUpstreamHandler):
         ext = os.path.splitext(log.image_filename or "")[1].lower()
         if ext not in {".jpg", ".jpeg", ".png"}:
             ext = ".jpg"
-        object_key = f"{datetime.datetime.utcnow():%Y%m%d}/{sync_key}{ext}"
+        object_key = f"{datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):%Y%m%d}/{sync_key}{ext}"
         file_path = private_path("surveillance", object_key)
         file_path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = file_path.with_name(f".{file_path.name}.{secrets.token_hex(6)}.tmp")
@@ -372,7 +372,7 @@ class SQLAlchemyUpstreamHandler(AbstractUpstreamHandler):
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail="Device callback is not securely provisioned") from exc
             now_utc = datetime.datetime.now(datetime.timezone.utc)
-            device.last_heartbeat = datetime.datetime.utcnow()
+            device.last_heartbeat = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
             device.is_active = True
 
             telemetry: Dict[str, Any] = {}
@@ -407,7 +407,7 @@ class SQLAlchemyUpstreamHandler(AbstractUpstreamHandler):
         return {
             "status": "alive",
             "device_id": hb.device_id,
-            "timestamp": datetime.datetime.utcnow().isoformat(),
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat(),
             "server_utc_time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
@@ -592,7 +592,7 @@ def ingest_surveillance_clip(
             dt_val = datetime.datetime.fromisoformat(cleaned)
             return dt_val.replace(tzinfo=None)
         except ValueError:
-            return datetime.datetime.utcnow()
+            return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
     start_dt = _parse_iso(payload.start_time)
     end_dt = _parse_iso(payload.end_time)
@@ -645,7 +645,7 @@ def ingest_surveillance_clip(
             )
             .all()
         )
-        now_utc = datetime.datetime.utcnow()
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         for wl in wl_rows:
             if wl.expires_at and wl.expires_at < now_utc:
                 continue

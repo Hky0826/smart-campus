@@ -218,29 +218,12 @@ def plan_turn(
             planner_context = replace(context, roles=())
 
     candidates = _catalog_candidates(query, planner_context, db)
-    formatted_history = []
-    if chat_history:
-        for turn in chat_history[-3:]:
-            if isinstance(turn, dict):
-                u = turn.get("user")
-                a = turn.get("assistant")
-                if not u and not a and "role" in turn:
-                    role = str(turn.get("role", "")).lower()
-                    content = str(turn.get("content", "")).strip()
-                    if role in ("user", "human"):
-                        u = content
-                    elif role in ("assistant", "model", "bot"):
-                        a = content
-            else:
-                u = getattr(turn, "user", None)
-                a = getattr(turn, "assistant", None)
-            item = {}
-            if u:
-                item["user"] = str(u).strip()
-            if a:
-                item["assistant"] = str(a).strip()
-            if item:
-                formatted_history.append(item)
+    from RagChatbot.utils.history import normalize_chat_history
+
+    formatted_history = [
+        {k: v for k, v in item.items() if v}
+        for item in normalize_chat_history(chat_history, max_turns=3)
+    ]
 
     payload = {
         "user_text": query,

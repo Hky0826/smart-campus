@@ -124,35 +124,11 @@ class SCRFDDetector:
             return []
             
         # Non-Maximum Suppression (NMS)
+        from shared.edge_common.nms import nms_boxes
+
         boxes = np.array(proposals, dtype=np.float32)
         scores = np.array(confidences, dtype=np.float32)
-        
-        # Calculate box areas
-        x1 = boxes[:, 0]
-        y1 = boxes[:, 1]
-        x2 = boxes[:, 2]
-        y2 = boxes[:, 3]
-        areas = (x2 - x1) * (y2 - y1)
-        
-        order = scores.argsort()[::-1]
-        keep = []
-        
-        while order.size > 0:
-            i = order[0]
-            keep.append(i)
-            
-            xx1 = np.maximum(x1[i], x1[order[1:]])
-            yy1 = np.maximum(y1[i], y1[order[1:]])
-            xx2 = np.minimum(x2[i], x2[order[1:]])
-            yy2 = np.minimum(y2[i], y2[order[1:]])
-            
-            w_int = np.maximum(0.0, xx2 - xx1)
-            h_int = np.maximum(0.0, yy2 - yy1)
-            inter = w_int * h_int
-            
-            iou = inter / (areas[i] + areas[order[1:]] - inter + 1e-8)
-            inds = np.where(iou <= self.nms_thresh)[0]
-            order = order[inds + 1]
+        keep = nms_boxes(boxes, scores, self.nms_thresh)
             
         results = []
         for idx in keep:

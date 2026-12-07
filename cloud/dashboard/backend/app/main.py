@@ -2,6 +2,7 @@ import os
 import sys
 import uuid
 import logging
+from contextlib import asynccontextmanager
 
 # Add the parent directory of 'app' to sys.path so Python can find the 'app' module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -38,41 +39,10 @@ from app.core.security_headers import SecurityHeadersMiddleware
 from RagChatbot.router import router as chatbot_router
 from app.routers.mapping import router as mapping_router, public_router as mapping_public_router
 
-# Create the FastAPI app instance
-app = FastAPI(
-    title="Smart Campus Administrative Dashboard Backend",
-    description="Enterprise-grade administrative API and database manager.",
-    version="1.0.0"
-)
-logger = logging.getLogger("smart-campus.api")
-
-
-@app.middleware("http")
-async def correlation_context(request: Request, call_next):
-    correlation_id = request.headers.get("X-Correlation-ID")
-    if not correlation_id or len(correlation_id) > 64 or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for ch in correlation_id):
-        correlation_id = uuid.uuid4().hex
-    request.state.correlation_id = correlation_id
-    try:
-        response = await call_next(request)
-    except Exception:
-        logger.exception("Unhandled request failure correlation_id=%s method=%s path=%s", correlation_id, request.method, request.url.path)
-        response = JSONResponse(status_code=500, content={"detail": "Request could not be completed", "correlation_id": correlation_id})
-    response.headers["X-Correlation-ID"] = correlation_id
-    return response
-app.add_middleware(SecurityHeadersMiddleware)
-app.add_middleware(CSRFMiddleware)
-
-
-@app.middleware("http")
-async def block_legacy_private_paths(request, call_next):
-    if request.url.path.startswith(("/static/uploads", "/dashboard/uploads")):
-        return PlainTextResponse("Not found", status_code=404)
-    return await call_next(request)
-
-@app.on_event("startup")
-def load_vector_store():
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     settings.validate_security()
+    settings.ensure_storage_dirs()
     from app.db_init import (
         ensure_speech_tables_and_seed,
         ensure_device_provisioning_columns,
@@ -115,7 +85,42 @@ def load_vector_store():
                 daemon=True,
             ).start()
     except Exception:
-        pass
+        logger.debug("Background node embedding thread setup skipped", exc_info=True)
+    yield
+
+
+# Create the FastAPI app instance
+app = FastAPI(
+    title="Smart Campus Administrative Dashboard Backend",
+    description="Enterprise-grade administrative API and database manager.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+logger = logging.getLogger("smart-campus.api")
+
+
+@app.middleware("http")
+async def correlation_context(request: Request, call_next):
+    correlation_id = request.headers.get("X-Correlation-ID")
+    if not correlation_id or len(correlation_id) > 64 or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for ch in correlation_id):
+        correlation_id = uuid.uuid4().hex
+    request.state.correlation_id = correlation_id
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("Unhandled request failure correlation_id=%s method=%s path=%s", correlation_id, request.method, request.url.path)
+        response = JSONResponse(status_code=500, content={"detail": "Request could not be completed", "correlation_id": correlation_id})
+    response.headers["X-Correlation-ID"] = correlation_id
+    return response
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(CSRFMiddleware)
+
+
+@app.middleware("http")
+async def block_legacy_private_paths(request, call_next):
+    if request.url.path.startswith(("/static/uploads", "/dashboard/uploads")):
+        return PlainTextResponse("Not found", status_code=404)
+    return await call_next(request)
 
 # CORS Middleware Configuration
 # Allows React frontend (e.g. running on Vite dev server port 5173) to consume APIs
@@ -164,11 +169,11 @@ except Exception as exc:
 def redirect_to_dashboard():
     return RedirectResponse(url="/dashboard/")
 
-# Mount the static files directory to serve the unified Vite dashboard SPA
+# Mount only the built Vite dashboard assets (legacy un-bundled static files removed)
 static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-vite_index_path = os.path.join(static_dir, "vite", "index.html")
-if not os.path.exists(static_dir):
-    os.makedirs(static_dir)
+vite_dir = os.path.join(static_dir, "vite")
+vite_index_path = os.path.join(vite_dir, "index.html")
+os.makedirs(vite_dir, exist_ok=True)
 
 @app.get("/dashboard", include_in_schema=False)
 @app.get("/dashboard/", include_in_schema=False)
@@ -179,11 +184,11 @@ if not os.path.exists(static_dir):
 def dashboard_spa_fallback(full_path: str = ""):
     if os.path.isfile(vite_index_path):
         return FileResponse(vite_index_path)
-    return FileResponse(os.path.join(static_dir, "index.html"))
+    return PlainTextResponse("Dashboard build not found. Run 'npm run build' in cloud/dashboard/frontend.", status_code=503)
 
-# Only the built dashboard assets are served here. Private uploads are stored
+# Only the built Vite dashboard assets are served here. Private uploads are stored
 # under settings.PRIVATE_STORAGE_ROOT and have authenticated download routes.
-app.mount("/static", StaticFiles(directory=static_dir), name="static-assets")
+app.mount("/static/vite", StaticFiles(directory=vite_dir), name="static-vite-assets")
 
 @app.get("/health", tags=["Health"])
 @app.get("/api/health", tags=["Health"])

@@ -259,7 +259,7 @@ class PersonalDataRepository:
             filters = [or_(Appointment.guest_user_id == context.user_id, Appointment.host_user_id == context.user_id)]
 
         if now_utc is None:
-            current_utc = dt.datetime.utcnow()
+            current_utc = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         elif now_utc.tzinfo is not None:
             current_utc = now_utc.astimezone(dt.timezone.utc).replace(tzinfo=None)
         else:
@@ -328,7 +328,7 @@ class PersonalDataRepository:
     def _visitor_expired(expiry) -> bool:
         if expiry is None:
             return True
-        return expiry.replace(tzinfo=None) < dt.datetime.utcnow()
+        return expiry.replace(tzinfo=None) < dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
     def _timetable_dto(self, row) -> SafeTimetableEntry:
         course = row.course

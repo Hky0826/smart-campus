@@ -243,7 +243,7 @@ def chatbot_health():
     return HealthResponse(
         status="ok",
         google_api_configured=bool(rag_settings.GOOGLE_API_KEY),
-        timestamp=datetime.datetime.utcnow(),
+        timestamp=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
     )
 
 

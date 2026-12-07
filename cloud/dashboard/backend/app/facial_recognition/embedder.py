@@ -29,62 +29,21 @@ try:
 except Exception:
     _HAS_ONNXRT = False
 
-# FIX 1: Ensure Python can see the 'backbones' folder relative to this script
-_CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _CURRENT_DIR not in sys.path:
-    sys.path.insert(0, _CURRENT_DIR)
+import logging
 
+logger = logging.getLogger(__name__)
+
+_get_model = None
+_HAS_BACKBONES = False
 try:
-    # Try multiple import strategies so `backbones` is found in various run contexts.
-    _get_model = None
-    _HAS_BACKBONES = False
-
-    # 1) Direct import from same folder (if FacialRecognition/custom is on PYTHONPATH)
+    from .backbones import get_model as _get_model
+    _HAS_BACKBONES = True
+except ImportError:
     try:
         from backbones import get_model as _get_model
         _HAS_BACKBONES = True
-    except Exception:
-        pass
-
-    # 2) Relative package import when running as a package
-    if not _HAS_BACKBONES:
-        try:
-            from .backbones import get_model as _get_model
-            _HAS_BACKBONES = True
-        except Exception:
-            pass
-
-    # 3) Add project parent to sys.path and try again
-    if not _HAS_BACKBONES:
-        project_root = os.path.abspath(os.path.join(_CURRENT_DIR, '..'))
-        if project_root not in sys.path:
-            sys.path.insert(0, project_root)
-        try:
-            from backbones import get_model as _get_model
-            _HAS_BACKBONES = True
-        except Exception:
-            pass
-
-    # 4) Last-resort: load module directly from file using importlib
-    if not _HAS_BACKBONES:
-        try:
-            import importlib.util
-            backbones_init = os.path.join(_CURRENT_DIR, 'backbones', '__init__.py')
-            if os.path.exists(backbones_init):
-                spec = importlib.util.spec_from_file_location('backbones', backbones_init)
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                _get_model = getattr(mod, 'get_model', None)
-                if _get_model is not None:
-                    _HAS_BACKBONES = True
-        except Exception:
-            _HAS_BACKBONES = False
-
-    if not _HAS_BACKBONES:
-        _get_model = None
-except Exception:
-    _HAS_BACKBONES = False
-    _get_model = None
+    except ImportError as exc:
+        logger.debug("Optional local backbones package unavailable; falling back to ONNX/TorchScript: %s", exc)
 
 
 class EdgeFaceEmbedder:
