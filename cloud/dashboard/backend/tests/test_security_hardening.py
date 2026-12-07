@@ -23,3 +23,17 @@ def test_jwt_secret_has_no_default_fallback(monkeypatch):
         assert "JWT_SECRET" in str(exc)
     else:
         raise AssertionError("missing JWT_SECRET must fail validation")
+
+
+def test_ai_floorplan_endpoints_require_admin_auth(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    client = TestClient(app)
+    dummy_file = {"file": ("floor.png", b"fake-png-bytes", "image/png")}
+
+    resp_wall = client.post("/api/v1/wall-detection", files=dummy_file)
+    assert resp_wall.status_code == 401
+
+    resp_analyze = client.post("/api/v1/analyze/floorplan", files=dummy_file)
+    assert resp_analyze.status_code == 401

@@ -14,6 +14,7 @@ No business logic lives here. All CV processing is in modules/wall_detection/.
 
 from __future__ import annotations
 
+import os
 import time
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
@@ -102,15 +103,22 @@ async def detect_walls(
         grid_scale=grid_scale,
     )
 
-    # ── Read file bytes ────────────────────────────────────────────────────────
+    # ── Read file bytes with upload cap ────────────────────────────────────────
+    max_bytes = int(os.getenv("MAX_FLOORPLAN_UPLOAD_BYTES", str(25 * 1024 * 1024)))
     try:
-        image_bytes = await file.read()
+        image_bytes = await file.read(max_bytes + 1)
     except Exception as exc:
         logger.error("Failed to read uploaded file", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Failed to read uploaded file: {exc}",
         ) from exc
+
+    if len(image_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Uploaded file exceeds maximum allowed size ({max_bytes} bytes).",
+        )
 
     if len(image_bytes) == 0:
         raise HTTPException(

@@ -22,7 +22,7 @@ ai_services_path = os.path.abspath(os.path.join(project_root, "mapping_and_notif
 if ai_services_path not in sys.path:
     sys.path.insert(0, ai_services_path)
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, FileResponse, PlainTextResponse, JSONResponse
@@ -35,6 +35,7 @@ from sync.edge_to_cloud import cloud_sync_service as upstream_sync
 from app.core.database import Base, engine, SessionLocal
 from app.core.config import settings
 from app.core.csrf import CSRFMiddleware
+from app.core.security import verify_system_admin
 from app.core.security_headers import SecurityHeadersMiddleware
 from RagChatbot.router import router as chatbot_router
 from app.routers.mapping import router as mapping_router, public_router as mapping_public_router
@@ -161,7 +162,7 @@ app.include_router(mapping_public_router, include_in_schema=False)
 # Mapping & Floorplan AI Computer Vision microservice endpoints (/api/v1/wall-detection, /api/v1/analyze/floorplan)
 try:
     from src.api.router import api_router as ai_api_router
-    app.include_router(ai_api_router)
+    app.include_router(ai_api_router, dependencies=[Depends(verify_system_admin)])
 except Exception as exc:
     logger.warning("Mapping AI services router could not be mounted: %s", exc)
 

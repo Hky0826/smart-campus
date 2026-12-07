@@ -17,6 +17,8 @@ No analysis logic lives here. All processing is in services/floorplan_analyzer.p
 
 from __future__ import annotations
 
+import os
+
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 
@@ -172,9 +174,10 @@ async def analyze_floorplan(
         debug_mode=debug_mode,
     )
 
-    # ── Read file bytes ────────────────────────────────────────────────────────
+    # ── Read file bytes with upload cap ────────────────────────────────────────
+    max_bytes = int(os.getenv("MAX_FLOORPLAN_UPLOAD_BYTES", str(25 * 1024 * 1024)))
     try:
-        image_bytes = await file.read()
+        image_bytes = await file.read(max_bytes + 1)
     except Exception as exc:
         logger.error("Failed to read uploaded file", error=str(exc))
         raise HTTPException(
@@ -182,11 +185,21 @@ async def analyze_floorplan(
             detail=f"Failed to read uploaded file: {exc}",
         ) from exc
 
+    if len(image_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Uploaded file exceeds maximum allowed size ({max_bytes} bytes).",
+        )
+
     if len(image_bytes) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is empty.",
         )
+
+    effective_debug_mode = (
+        False if os.getenv("APP_ENV", "development").strip().lower() == "production" else debug_mode
+    )
 
     # ── Run analysis pipeline ──────────────────────────────────────────────────
     try:
@@ -204,7 +217,7 @@ async def analyze_floorplan(
             wall_clearance_px=wall_clearance_px,
             max_ai_width=max_ai_width,
             max_ai_height=max_ai_height,
-            debug_mode=debug_mode,
+            debug_mode=effective_debug_mode,
             debug_prefix=f"fp_{file.filename or 'unknown'}",
         )
     except ImageLoadError as exc:
