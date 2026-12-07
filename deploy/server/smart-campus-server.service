@@ -10,6 +10,7 @@ Group=__APP_USER__
 WorkingDirectory=__INSTALL_DIR__
 EnvironmentFile=/etc/smart-campus/production.env
 Environment=PYTHONUNBUFFERED=1
+Environment=UVICORN_HOST=127.0.0.1
 ExecStart=__INSTALL_DIR__/.venv/bin/python __INSTALL_DIR__/cloud/run_cloud_services.py
 Restart=always
 RestartSec=3

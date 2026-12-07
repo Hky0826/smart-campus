@@ -4,12 +4,19 @@ Campus Mapping, Navigation, Kiosk Wayfinding, Notifications, and AI Floorplan
 Computer Vision are now natively integrated into the central FastAPI backend.
 """
 
+import logging
 import os
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("smart-campus.supervisor")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AI_SERVICES_DIR = REPO_ROOT / "mapping_and_notification" / "ai-services"
@@ -52,10 +59,10 @@ def _terminate_processes(processes: list[subprocess.Popen]) -> None:
 
 def main() -> int:
     port = os.getenv("PORT", "8000")
+    host = os.getenv("UVICORN_HOST", "0.0.0.0").strip() or "0.0.0.0"
+    forwarded_allow_ips = os.getenv("TRUSTED_PROXY_IPS", "127.0.0.1,::1").strip() or "127.0.0.1,::1"
 
-    print("=" * 60)
-    print(f"[Supervisor] Starting Unified Smart Campus Cloud API (Port: {port})")
-    print("=" * 60)
+    logger.info("Starting Unified Smart Campus Cloud API (Host: %s, Port: %s)", host, port)
 
     fastapi_env = os.environ.copy()
     fastapi_env["PYTHONPATH"] = _build_pythonpath(fastapi_env.get("PYTHONPATH"))
@@ -67,9 +74,12 @@ def main() -> int:
             "uvicorn",
             "cloud.dashboard.backend.app.main:app",
             "--host",
-            "0.0.0.0",
+            host,
             "--port",
             str(port),
+            "--proxy-headers",
+            "--forwarded-allow-ips",
+            forwarded_allow_ips,
         ],
         cwd=str(REPO_ROOT),
         env=fastapi_env,
@@ -82,7 +92,7 @@ def main() -> int:
         nonlocal shutdown_requested
         if not shutdown_requested:
             shutdown_requested = True
-            print(f"\n[Supervisor] Received signal {signum}. Terminating FastAPI...")
+            logger.info("Received signal %s. Terminating FastAPI...", signum)
             _terminate_processes(managed_processes)
         sys.exit(0)
 
@@ -92,9 +102,9 @@ def main() -> int:
     exit_code = 0
     try:
         exit_code = fastapi_proc.wait()
-        print(f"[Supervisor] FastAPI exited with code {exit_code}")
+        logger.info("FastAPI exited with code %s", exit_code)
     except KeyboardInterrupt:
-        print("\n[Supervisor] Interrupted by user. Terminating services...")
+        logger.info("Interrupted by user. Terminating services...")
         exit_code = 0
     finally:
         _terminate_processes(managed_processes)

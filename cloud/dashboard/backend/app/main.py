@@ -27,6 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, FileResponse, PlainTextResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
+from sqlalchemy import text
 
 from app.routers import auth, iam, rag, infrastructure, academics, references, embeddings, self_enroll, surveillance
 from app.routers.edge_auth import router as edge_auth_router
@@ -93,13 +94,32 @@ async def lifespan(_app: FastAPI):
 
 
 # Create the FastAPI app instance
+_is_prod = settings.APP_ENV == "production"
 app = FastAPI(
     title="Smart Campus Administrative Dashboard Backend",
     description="Enterprise-grade administrative API and database manager.",
     version="1.0.0",
+    docs_url=None if _is_prod else "/docs",
+    redoc_url=None if _is_prod else "/redoc",
+    openapi_url=None if _is_prod else "/openapi.json",
     lifespan=lifespan,
 )
 logger = logging.getLogger("smart-campus.api")
+
+
+# Middleware execution order (Starlette/FastAPI applies middlewares LIFO: last registered is outermost):
+# CORSMiddleware -> correlation_context -> SecurityHeadersMiddleware -> block_legacy_private_paths -> CSRFMiddleware
+app.add_middleware(CSRFMiddleware)
+
+
+@app.middleware("http")
+async def block_legacy_private_paths(request, call_next):
+    if request.url.path.startswith(("/static/uploads", "/dashboard/uploads")):
+        return PlainTextResponse("Not found", status_code=404)
+    return await call_next(request)
+
+
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 @app.middleware("http")
@@ -115,15 +135,7 @@ async def correlation_context(request: Request, call_next):
         response = JSONResponse(status_code=500, content={"detail": "Request could not be completed", "correlation_id": correlation_id})
     response.headers["X-Correlation-ID"] = correlation_id
     return response
-app.add_middleware(SecurityHeadersMiddleware)
-app.add_middleware(CSRFMiddleware)
 
-
-@app.middleware("http")
-async def block_legacy_private_paths(request, call_next):
-    if request.url.path.startswith(("/static/uploads", "/dashboard/uploads")):
-        return PlainTextResponse("Not found", status_code=404)
-    return await call_next(request)
 
 # CORS Middleware Configuration
 # Allows React frontend (e.g. running on Vite dev server port 5173) to consume APIs
@@ -197,3 +209,14 @@ app.mount("/static/vite", StaticFiles(directory=vite_dir), name="static-vite-ass
 @app.get("/api/health", tags=["Health"])
 def health_check():
     return {"status": "healthy", "service": "Smart Campus Dashboard & AI API"}
+
+
+@app.get("/api/health/ready", tags=["Health"])
+def readiness_check():
+    try:
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+        return {"status": "ready", "database": "ok"}
+    except Exception:
+        logger.exception("Readiness check failed: database unreachable")
+        return JSONResponse(status_code=503, content={"status": "unready", "database": "error"})

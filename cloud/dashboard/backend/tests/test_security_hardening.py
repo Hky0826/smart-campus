@@ -37,3 +37,26 @@ def test_ai_floorplan_endpoints_require_admin_auth(monkeypatch):
 
     resp_analyze = client.post("/api/v1/analyze/floorplan", files=dummy_file)
     assert resp_analyze.status_code == 401
+
+
+def test_readiness_and_csrf_error_include_security_and_correlation_headers():
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    client = TestClient(app)
+
+    ready_resp = client.get("/api/health/ready")
+    assert ready_resp.status_code in {200, 503}
+    assert "X-Correlation-ID" in ready_resp.headers
+    assert ready_resp.headers.get("X-Content-Type-Options") == "nosniff"
+    assert ready_resp.headers.get("X-Frame-Options") == "SAMEORIGIN"
+
+    # A mutating request carrying an auth cookie without X-CSRF-Token should be 403
+    # AND still carry correlation + security headers.
+    csrf_resp = client.post(
+        "/api/auth/logout",
+        cookies={"access_token": "dummy-cookie-value"},
+    )
+    assert csrf_resp.status_code == 403
+    assert "X-Correlation-ID" in csrf_resp.headers
+    assert csrf_resp.headers.get("X-Content-Type-Options") == "nosniff"
