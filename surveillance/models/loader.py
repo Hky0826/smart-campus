@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 from pathlib import Path
@@ -67,15 +68,25 @@ class MockHailoModelRunner(BaseHailoRunner):
         return {"output_0": np.zeros((1, 10), dtype=np.float32)}
 
 
+def _default_allow_mock() -> bool:
+    """Fail closed in production; only allow mock runners when explicitly enabled."""
+    if os.getenv("APP_ENV", "").strip().lower() == "production":
+        return False
+    return os.getenv("SURVEILLANCE_ALLOW_MOCK", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 class HailoModelRunner(BaseHailoRunner):
     """HailoRT wrapper for HEF model inference."""
 
-    def __init__(self, hef_path: str | Path, allow_mock: bool = True) -> None:
+    def __init__(self, hef_path: str | Path, allow_mock: Optional[bool] = None) -> None:
         self.hef_path = Path(hef_path)
         self.is_mock = False
+        resolved_allow_mock = _default_allow_mock() if allow_mock is None else bool(allow_mock)
+        if os.getenv("APP_ENV", "").strip().lower() == "production":
+            resolved_allow_mock = False
 
         if not self.hef_path.exists():
-            if allow_mock:
+            if resolved_allow_mock:
                 logger.warning(
                     "HEF model file not found at '%s'. Falling back to MockHailoModelRunner.",
                     self.hef_path,
@@ -100,7 +111,7 @@ class HailoModelRunner(BaseHailoRunner):
                 VDevice,
             )
         except Exception as exc:
-            if allow_mock:
+            if resolved_allow_mock:
                 logger.warning(
                     "HailoRT unavailable (%s). Falling back to MockHailoModelRunner for %s.",
                     exc,
@@ -151,7 +162,7 @@ class HailoModelRunner(BaseHailoRunner):
                 self.output_names,
             )
         except Exception as exc:
-            if allow_mock:
+            if resolved_allow_mock:
                 logger.warning(
                     "Failed to initialize Hailo device/stream for %s (%s). Falling back to mock.",
                     self.hef_path.name,
@@ -200,8 +211,10 @@ def _get_shared_vdevice(vdevice_cls: Any) -> Any:
 class HailoModelManager:
     """Manages lifecycle and loading of multiple HEF models."""
 
-    def __init__(self, allow_mock: bool = True) -> None:
-        self.allow_mock = allow_mock
+    def __init__(self, allow_mock: Optional[bool] = None) -> None:
+        self.allow_mock = _default_allow_mock() if allow_mock is None else bool(allow_mock)
+        if os.getenv("APP_ENV", "").strip().lower() == "production":
+            self.allow_mock = False
         self.runners: Dict[str, BaseHailoRunner] = {}
 
     def load_model(self, model_key: str, path: str | Path) -> BaseHailoRunner:

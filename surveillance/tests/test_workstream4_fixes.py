@@ -86,7 +86,7 @@ class Workstream4RegressionTests(unittest.TestCase):
             embedder.embed.assert_not_called()
 
     def test_yolox_filters_non_person_classes_and_yunet_dynamic_grids(self):
-        yolox = YOLOXPersonDetector("mock_yolox.hef")
+        yolox = YOLOXPersonDetector("mock_yolox.hef", allow_mock=True)
         self.assertFalse(yolox.ignore_class_id)
 
         # Two boxes: [class_id=2 (car), score=0.95] and [class_id=0 (person), score=0.90]

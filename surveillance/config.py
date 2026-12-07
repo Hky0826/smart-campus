@@ -162,7 +162,7 @@ class SurveillanceConfig:
     face_embedder_model_path: Path = field(default_factory=_default_face_embedder_path)
 
     # Input & Camera
-    camera: str = os.getenv("SURVEILLANCE_CAMERA", os.getenv("EDGE_CAMERA", DEFAULT_CAMERA))
+    camera: str = field(default_factory=lambda: os.getenv("SURVEILLANCE_CAMERA", os.getenv("EDGE_CAMERA", DEFAULT_CAMERA)))
     database_path: Path = default_database_path()
     database_encryption_key: str = field(
         default_factory=lambda: os.getenv(

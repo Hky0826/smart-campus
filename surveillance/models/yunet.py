@@ -167,9 +167,10 @@ class YuNetFaceDetector:
         confidence_threshold: float = 0.85,
         nms_threshold: float = 0.3,
         runner: Optional[BaseHailoRunner] = None,
+        allow_mock: Optional[bool] = None,
     ) -> None:
         self.hef_path = Path(hef_path)
-        self.runner = runner or HailoModelRunner(self.hef_path, allow_mock=True)
+        self.runner = runner or HailoModelRunner(self.hef_path, allow_mock=allow_mock)
         self.confidence_threshold = float(confidence_threshold)
         self.nms_threshold = float(nms_threshold)
         self.input_size = _parse_input_size(getattr(self.runner, "input_shape", None), default=input_size)

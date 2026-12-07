@@ -151,9 +151,10 @@ class YOLOXPersonDetector:
         person_class_id: int = 0,
         ignore_class_id: bool = False,
         runner: Optional[BaseHailoRunner] = None,
+        allow_mock: Optional[bool] = None,
     ) -> None:
         self.hef_path = Path(hef_path)
-        self.runner = runner or HailoModelRunner(self.hef_path, allow_mock=True)
+        self.runner = runner or HailoModelRunner(self.hef_path, allow_mock=allow_mock)
         self.confidence_threshold = float(confidence_threshold)
         self.person_class_id = int(person_class_id)
         self.ignore_class_id = bool(ignore_class_id)

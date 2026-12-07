@@ -26,10 +26,11 @@ class AuraFaceEmbedder:
         hef_path: str | Path,
         input_size: Tuple[int, int] = (112, 112),
         runner: Optional[BaseHailoRunner] = None,
+        allow_mock: Optional[bool] = None,
     ) -> None:
         self.hef_path = Path(hef_path)
         self.input_size = input_size
-        self.runner = runner or HailoModelRunner(self.hef_path, allow_mock=True)
+        self.runner = runner or HailoModelRunner(self.hef_path, allow_mock=allow_mock)
 
     def preprocess(self, aligned_face_bgr: np.ndarray) -> np.ndarray:
         """Preprocess aligned face image to AuraFace float32 input tensor."""

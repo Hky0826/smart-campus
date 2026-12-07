@@ -1,7 +1,11 @@
 """Unit tests for Hailo model loading, path configuration, and mock fallbacks."""
 
+import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
 from surveillance.config import SurveillanceConfig
 from surveillance.models.loader import HailoModelRunner, HailoModelManager, MockHailoModelRunner
 from surveillance.models.yolox import YOLOXPersonDetector
@@ -23,14 +27,16 @@ class TestModelLoading(unittest.TestCase):
         self.assertEqual(config.face_embedder_model_path, Path("custom/arcface_r50.hef"))
 
     def test_default_model_path_resolution(self):
-        config = SurveillanceConfig()
-        self.assertEqual(config.camera, "adb")
-        self.assertEqual(config.person_detector_model_path.name, "yolov8s.hef")
-        self.assertEqual(config.face_detector_model_path.name, "scrfd_10g.hef")
-        self.assertEqual(config.face_embedder_model_path.name, "arcface_r50.hef")
+        env_clean = {k: v for k, v in os.environ.items() if k not in {"SURVEILLANCE_CAMERA", "EDGE_CAMERA"}}
+        with patch.dict(os.environ, env_clean, clear=True):
+            config = SurveillanceConfig()
+            self.assertEqual(config.camera, "adb")
+            self.assertEqual(config.person_detector_model_path.name, "yolov8s.hef")
+            self.assertEqual(config.face_detector_model_path.name, "scrfd_10g.hef")
+            self.assertEqual(config.face_embedder_model_path.name, "arcface_r50.hef")
 
     def test_yolov8_hailo_nms_by_class_postprocess(self):
-        detector = YOLOXPersonDetector("mock_yolov8s.hef", confidence_threshold=0.5)
+        detector = YOLOXPersonDetector("mock_yolov8s.hef", confidence_threshold=0.5, allow_mock=True)
         # Packed HAILO_NMS_BY_CLASS: class 0 (person) has 1 box, class 2 (car) has 1 box
         buf = np.zeros((1, 40080), dtype=np.float32)
         flat = buf[0]
@@ -53,7 +59,7 @@ class TestModelLoading(unittest.TestCase):
         self.assertAlmostEqual(float(boxes[0][4]), 0.88, places=3)
 
     def test_scrfd_postprocess_decodes_box_and_landmarks(self):
-        detector = SCRFDFaceDetector("mock_scrfd_10g.hef", confidence_threshold=0.6)
+        detector = SCRFDFaceDetector("mock_scrfd_10g.hef", confidence_threshold=0.6, allow_mock=True)
         scores_32 = np.zeros((1, 20, 20, 2), dtype=np.float32)
         bboxes_32 = np.zeros((1, 20, 20, 8), dtype=np.float32)
         kps_32 = np.zeros((1, 20, 20, 20), dtype=np.float32)
@@ -86,6 +92,12 @@ class TestModelLoading(unittest.TestCase):
         with self.assertRaises((FileNotFoundError, RuntimeError)):
             HailoModelRunner("non_existent_model.hef", allow_mock=False)
 
+    def test_runner_fails_closed_by_default(self):
+        env_clean = {k: v for k, v in os.environ.items() if k != "SURVEILLANCE_ALLOW_MOCK"}
+        with patch.dict(os.environ, env_clean, clear=True):
+            with self.assertRaises((FileNotFoundError, RuntimeError)):
+                HailoModelRunner("non_existent_model.hef")
+
     def test_hailo_model_manager(self):
         manager = HailoModelManager(allow_mock=True)
         yolox_runner = manager.load_model("yolox", "models/yolox_m.hef")
@@ -93,9 +105,9 @@ class TestModelLoading(unittest.TestCase):
         self.assertEqual(manager.get_runner("yolox"), yolox_runner)
 
     def test_model_adapters_with_mock_runners(self):
-        yolox = YOLOXPersonDetector("models/yolox_m.hef")
-        yunet = YuNetFaceDetector("models/yunet.hef")
-        auraface = AuraFaceEmbedder("models/auraface.hef")
+        yolox = YOLOXPersonDetector("models/yolox_m.hef", allow_mock=True)
+        yunet = YuNetFaceDetector("models/yunet.hef", allow_mock=True)
+        auraface = AuraFaceEmbedder("models/auraface.hef", allow_mock=True)
 
         self.assertIsNotNone(yolox.runner)
         self.assertIsNotNone(yunet.runner)
