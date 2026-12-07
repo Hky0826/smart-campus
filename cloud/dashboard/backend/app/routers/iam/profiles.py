@@ -7,12 +7,26 @@ from .users import delete_user
 
 router = APIRouter()
 
+
+def _eager_profile_query(db: Session, model):
+    """Eager-load user sub-profiles, roles, and embeddings to avoid N+1 serialization queries."""
+    return db.query(model).options(
+        joinedload(model.user).selectinload(User.roles),
+        joinedload(model.user).selectinload(User.embeddings),
+        joinedload(model.user).joinedload(User.student),
+        joinedload(model.user).joinedload(User.lecturer),
+        joinedload(model.user).joinedload(User.staff),
+        joinedload(model.user).joinedload(User.visitor),
+        joinedload(model.user).joinedload(User.admin),
+    )
+
+
 # ==========================================
 # STUDENTS PROFILE CRUD (SYSTEM_ADMIN or SUPER_ADMIN)
 # ==========================================
 @router.get("/students", response_model=List[schemas.StudentResponse])
 def list_students(db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    return db.query(Student).all()
+    return _eager_profile_query(db, Student).all()
 
 @router.post("/students", response_model=schemas.StudentResponse)
 def create_student(student_in: schemas.StudentCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
@@ -145,7 +159,7 @@ def delete_student(student_id: str, background_tasks: BackgroundTasks, db: Sessi
 # ==========================================
 @router.get("/lecturers", response_model=List[schemas.LecturerResponse])
 def list_lecturers(db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    return db.query(Lecturer).all()
+    return _eager_profile_query(db, Lecturer).all()
 
 @router.post("/lecturers", response_model=schemas.LecturerResponse)
 def create_lecturer(lecturer_in: schemas.LecturerCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
@@ -291,7 +305,7 @@ def delete_lecturer(lecturer_id: str, background_tasks: BackgroundTasks, db: Ses
 # ==========================================
 @router.get("/staff", response_model=List[schemas.StaffResponse])
 def list_staff(db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    return db.query(Staff).all()
+    return _eager_profile_query(db, Staff).all()
 
 @router.post("/staff", response_model=schemas.StaffResponse)
 def create_staff(staff_in: schemas.StaffCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
@@ -405,7 +419,7 @@ def delete_staff(staff_id: str, background_tasks: BackgroundTasks, db: Session =
 # ==========================================
 @router.get("/visitors", response_model=List[schemas.VisitorResponse])
 def list_visitors(db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    return db.query(Visitor).all()
+    return _eager_profile_query(db, Visitor).all()
 
 @router.post("/visitors", response_model=schemas.VisitorResponse)
 def create_visitor(visitor_in: schemas.VisitorCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):

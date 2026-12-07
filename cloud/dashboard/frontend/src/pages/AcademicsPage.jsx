@@ -69,28 +69,35 @@ export function AcademicsPage() {
     placeholderData: (prev) => prev,
   });
 
-  // Reference datasets for form selectors
+  // Reference datasets for form selectors (load students separately so large student rosters do not block staff/faculty selectors)
   const { data: refs } = useQuery({
     queryKey: ['academics-crud-refs'],
     queryFn: async () => {
-      const [faculties, departments, programmes, courses, staff, lecturers, students, nodes] = await Promise.all([
+      const [faculties, departments, programmes, courses, staff, lecturers, nodes] = await Promise.all([
         cloudApi.get('/api/refs/faculties'),
         cloudApi.get('/api/refs/departments'),
         cloudApi.get('/api/refs/programmes'),
         cloudApi.get('/api/academics/courses'),
         cloudApi.get('/api/iam/staff'),
         cloudApi.get('/api/iam/lecturers'),
-        cloudApi.get('/api/iam/students'),
         cloudApi.get('/api/refs/nodes'),
       ]);
-      return { faculties, departments, programmes, courses, staff, lecturers, students, nodes };
+      return { faculties, departments, programmes, courses, staff, lecturers, nodes };
     },
+    staleTime: 30_000,
+  });
+
+  const { data: studentsRef } = useQuery({
+    queryKey: ['academics-students-ref'],
+    queryFn: () => cloudApi.get('/api/iam/students'),
+    enabled: activeTab === 'enrollments' || modal?.tab === 'enrollments',
     staleTime: 30_000,
   });
 
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ['academics'] });
     queryClient.invalidateQueries({ queryKey: ['academics-crud-refs'] });
+    queryClient.invalidateQueries({ queryKey: ['academics-students-ref'] });
     queryClient.invalidateQueries({ queryKey: ['iam-refs'] });
     queryClient.invalidateQueries({ queryKey: ['access-group-rule-refs'] });
   };
@@ -856,7 +863,7 @@ export function AcademicsPage() {
                       className={inputCls}
                     >
                       <option value="">Select student...</option>
-                      {(refs?.students || []).map((s) => (
+                      {(studentsRef || []).map((s) => (
                         <option key={s.student_id} value={s.student_id}>
                           {s.student_id} — {s.user?.full_name || ''} ({s.enrollment_status})
                         </option>
