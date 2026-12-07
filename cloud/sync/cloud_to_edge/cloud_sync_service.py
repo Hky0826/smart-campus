@@ -147,47 +147,13 @@ class AbstractDownstreamHandler(ABC):
 
 
 class EdgeWebSocketRegistry:
-    """Thread-safe registry of outbound edge WebSocket connections with optional Redis Pub/Sub fan-out."""
-
-    _REDIS_CHANNEL = "edge:ws:push"
+    """Thread-safe registry of outbound edge WebSocket connections (single-worker deployment)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._connections: Dict[str, tuple[WebSocket, asyncio.AbstractEventLoop]] = {}
-        self._redis_started = False
-
-    def _ensure_redis_subscriber(self) -> None:
-        if self._redis_started:
-            return
-        redis_url = os.getenv("REDIS_URL", "").strip()
-        if not redis_url:
-            return
-        self._redis_started = True
-
-        def _listen() -> None:
-            try:
-                import redis as redis_lib
-                client = redis_lib.from_url(redis_url, decode_responses=True)
-                pubsub = client.pubsub()
-                pubsub.subscribe(self._REDIS_CHANNEL)
-                for message in pubsub.listen():
-                    if message.get("type") != "message":
-                        continue
-                    try:
-                        envelope = json.loads(message["data"])
-                        target = envelope.get("device_id")
-                        payload = envelope.get("payload")
-                        if target and isinstance(payload, dict):
-                            self._send_local_sync(str(target), payload)
-                    except Exception:
-                        pass
-            except Exception as exc:
-                logger.warning("Redis WebSocket fan-out listener unavailable: %s", exc)
-
-        threading.Thread(target=_listen, daemon=True, name="edge-ws-redis-sub").start()
 
     def register(self, device_id: str, websocket: WebSocket, loop: asyncio.AbstractEventLoop) -> None:
-        self._ensure_redis_subscriber()
         with self._lock:
             self._connections[device_id] = (websocket, loop)
 
@@ -234,21 +200,7 @@ class EdgeWebSocketRegistry:
             return False
 
     def send_json_sync(self, device_id: str, payload: Dict[str, Any], timeout: float = 3.0) -> bool:
-        if self._send_local_sync(device_id, payload, timeout=timeout):
-            return True
-        redis_url = os.getenv("REDIS_URL", "").strip()
-        if redis_url:
-            try:
-                import redis as redis_lib
-                client = redis_lib.from_url(redis_url, decode_responses=True)
-                published = client.publish(
-                    self._REDIS_CHANNEL,
-                    json.dumps({"device_id": device_id, "payload": payload}, separators=(",", ":")),
-                )
-                return bool(published)
-            except Exception as exc:
-                logger.warning("Redis WebSocket publish failed: %s", exc)
-        return False
+        return self._send_local_sync(device_id, payload, timeout=timeout)
 
 
 _WS_REGISTRY = EdgeWebSocketRegistry()

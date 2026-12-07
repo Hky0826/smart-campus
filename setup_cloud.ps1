@@ -114,7 +114,7 @@ DB_PORT=3306
 DB_USER=root
 DB_PASSWORD=
 DB_NAME=smart_campus_db
-RATE_LIMIT_REDIS_URL=redis://127.0.0.1:6379/0
+RATE_LIMIT_BACKEND=database
 JWT_SECRET=your_super_secret_jwt_key_here_min_32_chars
 JWT_ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=120
@@ -169,76 +169,9 @@ with open(env_path, 'w', encoding='utf-8') as f:
 Write-Info "Environment configuration ready at: $envFile"
 
 # ---------------------------------------------------------------------------
-# 3. Docker & Redis Container Setup
+# 3. Rate Limiting (MySQL-backed; no Redis required)
 # ---------------------------------------------------------------------------
-Write-Step "Configuring Docker & Redis Service..."
-
-$redisContainer = "smart-campus-redis"
-$dockerAvailable = $false
-
-if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-    Write-Warn "Docker CLI was not found on your system."
-    if ($InstallDocker -or (Get-Command winget -ErrorAction SilentlyContinue)) {
-        Write-Step "Attempting to install Docker Desktop via Windows Package Manager (winget)..."
-        try {
-            winget install --id Docker.DockerDesktop -e --accept-source-agreements --accept-package-agreements
-            if ($LASTEXITCODE -eq 0) {
-                Write-Info "Docker Desktop installation completed."
-                Write-Warn "Please launch Docker Desktop from the Start Menu, complete any initial setup/restart, then re-run setup_cloud.ps1."
-            } else {
-                Write-Warn "winget installation exited with code $LASTEXITCODE. You can manually download Docker Desktop from: https://www.docker.com/products/docker-desktop/"
-            }
-        } catch {
-            Write-Warn "Could not execute winget. Download Docker Desktop manually from: https://www.docker.com/products/docker-desktop/"
-        }
-    } else {
-        Write-Warn "Download Docker Desktop manually from: https://www.docker.com/products/docker-desktop/"
-    }
-} else {
-    docker info *> $null
-    if ($LASTEXITCODE -eq 0) {
-        $dockerAvailable = $true
-    } else {
-        Write-Warn "Docker Desktop is installed but not currently running. Please launch Docker Desktop."
-    }
-}
-
-if ($dockerAvailable) {
-    $existingContainers = @(docker ps -a --filter "name=^$redisContainer`$" --format "{{.Names}}")
-    if ($existingContainers -notcontains $redisContainer) {
-        Write-Info "Creating and starting local Redis Docker container ($redisContainer)..."
-        docker run -d --name $redisContainer -p "127.0.0.1:6379:6379" --restart unless-stopped redis:7-alpine | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warn "Could not create Redis Docker container. Port 6379 may be in use."
-        }
-    } else {
-        $runningContainers = @(docker ps --filter "name=^$redisContainer`$" --format "{{.Names}}")
-        if ($runningContainers -notcontains $redisContainer) {
-            Write-Info "Starting existing Redis Docker container ($redisContainer)..."
-            docker start $redisContainer | Out-Null
-        } else {
-            Write-Info "Redis Docker container is already running."
-        }
-    }
-
-    # Ping Redis
-    $redisReady = $false
-    for ($i = 1; $i -le 10; $i++) {
-        $ping = docker exec $redisContainer redis-cli ping 2>$null
-        if ($LASTEXITCODE -eq 0 -and $ping -match "PONG") {
-            $redisReady = $true
-            break
-        }
-        Start-Sleep -Milliseconds 500
-    }
-    if ($redisReady) {
-        Write-Info "Redis service is online and responding (PONG)."
-    } else {
-        Write-Warn "Redis container did not respond to ping. Please verify Docker container logs."
-    }
-} else {
-    Write-Warn "Skipping Docker Redis auto-start. Ensure Redis is running locally at 127.0.0.1:6379."
-}
+Write-Step "Rate limiting uses MySQL (rate_limit_buckets / login_lockouts); no Redis required."
 
 # ---------------------------------------------------------------------------
 # 4. MySQL Connectivity & Database Preparation

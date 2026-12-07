@@ -50,6 +50,7 @@ async def lifespan(_app: FastAPI):
         ensure_access_group_tables,
         ensure_biometric_consent_table,
         ensure_iam_governance_columns,
+        ensure_rate_limit_tables,
     )
     from RagChatbot.retrieval.vector_store import vector_store
     with SessionLocal() as db:
@@ -59,6 +60,7 @@ async def lifespan(_app: FastAPI):
         ensure_access_group_tables(db)
         ensure_biometric_consent_table(db)
         ensure_iam_governance_columns(db)
+        ensure_rate_limit_tables(db)
         vector_store.load_from_db(db)
 
     # Populate missing campus node embeddings in a background thread so

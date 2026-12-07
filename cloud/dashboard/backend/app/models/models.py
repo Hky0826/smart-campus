@@ -1022,6 +1022,23 @@ class DeletedUser(Base):
     deleted_at = Column(DateTime, default=_utc_now_naive, nullable=False)
 
 
+class RateLimitBucket(Base):
+    __tablename__ = "rate_limit_buckets"
+
+    bucket_key = Column(String(255), primary_key=True)
+    hit_count = Column(Integer, nullable=False, default=0)
+    expires_at = Column(BigInteger, nullable=False, index=True)
+
+
+class LoginLockout(Base):
+    __tablename__ = "login_lockouts"
+
+    lock_key = Column(String(255), primary_key=True)
+    failure_count = Column(Integer, nullable=False, default=0)
+    window_expires_at = Column(BigInteger, nullable=False)
+    locked_until = Column(BigInteger, nullable=False, default=0, index=True)
+
+
 from sqlalchemy import event
 from sqlalchemy.sql import text
 

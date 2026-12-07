@@ -1,7 +1,7 @@
 [Unit]
 Description=Smart Campus Unified Server (FastAPI + React Dashboard + Sync + RAG)
-After=network-online.target mysql.service redis-server.service smart-campus-haraka.service
-Wants=network-online.target mysql.service redis-server.service smart-campus-haraka.service
+After=network-online.target mysql.service smart-campus-haraka.service
+Wants=network-online.target mysql.service smart-campus-haraka.service
 
 [Service]
 Type=simple

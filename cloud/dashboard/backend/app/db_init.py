@@ -583,6 +583,15 @@ def ensure_iam_governance_columns(db) -> None:
         db.commit()
 
 
+def ensure_rate_limit_tables(db) -> None:
+    """Create MySQL/SQLite rate_limit_buckets and login_lockouts tables if missing."""
+    from app.models.models import LoginLockout, RateLimitBucket
+    bind = db.get_bind()
+    if bind is not None:
+        RateLimitBucket.__table__.create(bind=bind, checkfirst=True)
+        LoginLockout.__table__.create(bind=bind, checkfirst=True)
+
+
 def main():
     create_database()
     run_migrations()

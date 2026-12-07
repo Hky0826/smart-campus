@@ -33,11 +33,11 @@ echo "Provisioning Native Smart Campus Server on Exabytes Linux"
 echo "Install Dir: ${INSTALL_DIR} | User: ${APP_USER} | Domain: ${DOMAIN}"
 echo "============================================================"
 
-# 1. System packages (native MySQL, Redis, Node.js for Haraka, Nginx, Python, OpenCV libs)
+# 1. System packages (native MySQL, Node.js for Haraka, Nginx, Python, OpenCV libs)
 apt-get update
 apt-get install -y --no-install-recommends \
     python3 python3-venv python3-pip \
-    mysql-server redis-server nodejs npm \
+    mysql-server nodejs npm \
     nginx certbot python3-certbot-nginx \
     libgl1 libglib2.0-0 curl ca-certificates
 
@@ -91,7 +91,7 @@ done
 cp "${INSTALL_DIR}/deploy/server/smart-campus-retention.timer" /etc/systemd/system/smart-campus-retention.timer
 
 systemctl daemon-reload
-systemctl enable mysql redis-server nginx
+systemctl enable mysql nginx
 systemctl enable smart-campus-haraka.service smart-campus-server.service smart-campus-retention.timer
 
 # 6. Install Nginx reverse proxy config

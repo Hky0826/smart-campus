@@ -21,7 +21,6 @@ sqlalchemy>=2.0.0
 alembic>=1.13.0
 mysql-connector-python>=8.4.0
 requests>=2.31.0
-redis>=5.0.0
 
 # RAG chatbot
 google-generativeai>=0.7.0

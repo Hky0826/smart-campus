@@ -32,6 +32,7 @@ jobs:
             cloud/dashboard/backend/tests/test_security_alerts.py \
             cloud/dashboard/backend/tests/test_security_hardening.py \
             cloud/dashboard/backend/tests/test_security_performance.py \
+            cloud/dashboard/backend/tests/test_mysql_rate_limit.py \
             cloud/dashboard/backend/tests/test_session_extend.py \
             cloud/dashboard/backend/tests/test_date_filter_validation.py \
             cloud/dashboard/backend/tests/test_biometric_retention.py \

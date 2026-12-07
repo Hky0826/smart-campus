@@ -12,7 +12,6 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $python = Join-Path $repoRoot ".venv\Scripts\python.exe"
-$redisContainer = "smart-campus-redis"
 $harakaContainer = "smart-campus-haraka"
 $harakaImage = "smart-campus-haraka:local"
 $envFile = Join-Path $repoRoot "cloud\dashboard\backend\.env"
@@ -133,46 +132,7 @@ if (-not (Test-Path -LiteralPath $python)) {
     Stop-WithMessage "The project virtual environment was not found. Create it first with: python -m venv .venv"
 }
 
-if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-    Stop-WithMessage "Docker CLI was not found. Install/start Docker Desktop, then run .\start_cloud.ps1 again."
-}
-
-docker info *> $null
-if ($LASTEXITCODE -ne 0) {
-    Stop-WithMessage "Docker Desktop is not running. Start Docker Desktop, wait until it is ready, then retry."
-}
-
-$containerNames = @(docker ps -a --filter "name=^$redisContainer`$" --format "{{.Names}}")
-if ($containerNames -notcontains $redisContainer) {
-    Write-Host "Creating local Redis container..." -ForegroundColor Cyan
-    docker run -d --name $redisContainer -p "127.0.0.1:6379:6379" --restart unless-stopped redis:7-alpine | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        Stop-WithMessage "Redis container creation failed. Check Docker Desktop and whether port 6379 is already in use."
-    }
-} else {
-    $runningNames = @(docker ps --filter "name=^$redisContainer`$" --format "{{.Names}}")
-    if ($runningNames -notcontains $redisContainer) {
-        Write-Host "Starting existing Redis container..." -ForegroundColor Cyan
-        docker start $redisContainer | Out-Host
-        if ($LASTEXITCODE -ne 0) {
-            Stop-WithMessage "The existing Redis container could not be started."
-        }
-    }
-}
-
-$redisReady = $false
-for ($attempt = 1; $attempt -le 15; $attempt++) {
-    $ping = docker exec $redisContainer redis-cli ping 2>$null
-    if ($LASTEXITCODE -eq 0 -and $ping -match "PONG") {
-        $redisReady = $true
-        break
-    }
-    Start-Sleep -Milliseconds 500
-}
-if (-not $redisReady) {
-    Stop-WithMessage "Redis did not become ready. Check: docker logs $redisContainer"
-}
-
+# Rate limiting is backed by MySQL (no Redis container required).
 # Notifications relay through the self-hosted Haraka SMTP service in cloud/haraka.
 # Start a local Haraka container when no external HARAKA_HOST is configured.
 $harakaHost = $env:HARAKA_HOST

@@ -57,7 +57,10 @@ class Settings:
         value.strip() for value in os.getenv("TRUSTED_PROXY_IPS", "").split(",") if value.strip()
     )
     DEVICE_CREDENTIAL_KEY: str = os.getenv("DEVICE_CREDENTIAL_KEY", "")
-    RATE_LIMIT_REDIS_URL: str = os.getenv("RATE_LIMIT_REDIS_URL", "")
+    RATE_LIMIT_BACKEND: str = os.getenv(
+        "RATE_LIMIT_BACKEND",
+        "database" if os.getenv("APP_ENV", "development").lower() == "production" else "memory",
+    ).strip().lower()
     PRIVATE_STORAGE_ROOT: Path = Path(
         os.getenv("PRIVATE_STORAGE_ROOT", str(Path(__file__).resolve().parents[4] / "runtime-data" / "private"))
     ).expanduser().resolve()
@@ -102,8 +105,8 @@ class Settings:
         self.validate_jwt_config()
         if self.APP_ENV == "production" and not self.DEVICE_CREDENTIAL_KEY:
             raise RuntimeError("DEVICE_CREDENTIAL_KEY must be provided by production secret storage")
-        if self.APP_ENV == "production" and not self.RATE_LIMIT_REDIS_URL:
-            raise RuntimeError("RATE_LIMIT_REDIS_URL must be provided in production")
+        if self.APP_ENV == "production" and self.RATE_LIMIT_BACKEND not in {"database", "mysql"}:
+            raise RuntimeError("RATE_LIMIT_BACKEND must be 'database' (MySQL) in production")
         if self.APP_ENV == "production" and (self.DB_USER.strip().lower() == "root" or not self.DB_PASSWORD.strip()):
             raise RuntimeError("Production requires a least-privilege database account with a password")
         if self.APP_ENV == "production" and not self.COOKIE_SECURE:
