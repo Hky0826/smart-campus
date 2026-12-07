@@ -51,7 +51,7 @@ def _terminate_processes(processes: list[subprocess.Popen]) -> None:
 
 
 def main() -> int:
-    port = os.getenv("PORT", "8080")
+    port = os.getenv("PORT", "8000")
 
     print("=" * 60)
     print(f"[Supervisor] Starting Unified Smart Campus Cloud API (Port: {port})")

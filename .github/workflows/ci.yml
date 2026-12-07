@@ -18,7 +18,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install pytest fastapi httpx pydantic[email] sqlalchemy pyjwt bcrypt cryptography passlib[bcrypt] python-dotenv requests numpy
-      - name: Run core access-policy, sync, and storage unit tests
+      - name: Run core access-policy, auth, sync, and storage unit tests
         run: |
           pytest -v \
             access_control/facial_recognition/tests/test_access_policy_security.py \
@@ -30,10 +30,19 @@ jobs:
             access_control/facial_recognition/tests/test_prune_edge_storage.py \
             cloud/dashboard/backend/tests/test_compliance_exports.py \
             cloud/dashboard/backend/tests/test_security_alerts.py \
+            cloud/dashboard/backend/tests/test_security_hardening.py \
+            cloud/dashboard/backend/tests/test_security_performance.py \
+            cloud/dashboard/backend/tests/test_session_extend.py \
+            cloud/dashboard/backend/tests/test_date_filter_validation.py \
             cloud/dashboard/backend/tests/test_biometric_retention.py \
             cloud/dashboard/backend/tests/test_watchlist_and_commands.py \
+            cloud/dashboard/backend/tests/test_surveillance_center.py \
             cloud/dashboard/backend/tests/test_haraka_relay.py \
-            surveillance/tests/test_sync_emmc.py
+            cloud/sync/test_sync.py \
+            surveillance/tests/test_sync_emmc.py \
+            surveillance/tests/test_edge_sqlite_pool.py \
+            surveillance/tests/test_database_and_sync.py \
+            surveillance/tests/test_continuous_recheck.py
 
   frontend-build:
     runs-on: ubuntu-latest

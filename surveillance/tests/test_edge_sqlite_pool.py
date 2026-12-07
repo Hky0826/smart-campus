@@ -51,3 +51,21 @@ def test_surveillance_config_requires_db_encryption_key_in_production(monkeypatc
 
     cfg_ok = SurveillanceConfig(database_encryption_key="strong-prod-key-0123456789")
     cfg_ok.validate_security()
+
+
+def test_surveillance_claim_pin_enforced_in_production(monkeypatch):
+    from fastapi import HTTPException
+    from surveillance.app import _require_admin_pin
+
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("SURVEILLANCE_ADMIN_PIN", raising=False)
+    with pytest.raises(HTTPException) as exc:
+        _require_admin_pin("", "pair")
+    assert exc.value.status_code == 403
+
+    monkeypatch.setenv("SURVEILLANCE_ADMIN_PIN", "987654")
+    with pytest.raises(HTTPException) as exc2:
+        _require_admin_pin("000000", "pair")
+    assert exc2.value.status_code == 403
+
+    _require_admin_pin("987654", "pair")

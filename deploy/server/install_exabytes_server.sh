@@ -70,6 +70,17 @@ chown -R "${APP_USER}:${APP_USER}" "${INSTALL_DIR}/cloud/haraka"
 chmod +x "${INSTALL_DIR}/cloud/haraka/entrypoint.sh"
 sudo -u "${APP_USER}" npm --prefix "${INSTALL_DIR}/cloud/haraka" install --omit=dev --no-audit --no-fund
 
+# 4c. Build React dashboard Vite bundle if not already built & seed default floorplans
+if [[ ! -f "${INSTALL_DIR}/cloud/dashboard/backend/app/static/vite/index.html" ]]; then
+    sudo -u "${APP_USER}" npm --prefix "${INSTALL_DIR}/cloud/dashboard/frontend" ci --ignore-scripts --no-audit --no-fund
+    sudo -u "${APP_USER}" npm --prefix "${INSTALL_DIR}/cloud/dashboard/frontend" run build
+fi
+mkdir -p "${INSTALL_DIR}/runtime-data/private/floorplans"
+if [[ -d "${INSTALL_DIR}/cloud/dashboard/backend/seed_floorplans" ]]; then
+    cp -n "${INSTALL_DIR}/cloud/dashboard/backend/seed_floorplans/"*.jpeg "${INSTALL_DIR}/runtime-data/private/floorplans/" 2>/dev/null || true
+    chown -R "${APP_USER}:${APP_USER}" "${INSTALL_DIR}/runtime-data/private/floorplans"
+fi
+
 # 5. Install systemd services & daily PDPA retention timer
 for unit in smart-campus-haraka.service smart-campus-server.service smart-campus-retention.service; do
     sed \

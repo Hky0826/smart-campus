@@ -67,9 +67,7 @@ router = APIRouter(prefix="/infra", tags=["Infrastructure & Access Control"])
 
 PAIRING_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 PAIRING_CODE_TTL_MINUTES = 15
-_CLAIM_RATE_LIMIT_LOCK = threading.Lock()
-_CLAIM_RATE_LIMIT_BUCKETS: dict[str, list[float]] = {}
-_CLAIM_RATE_LIMIT_WINDOW_SEC = 60.0
+_CLAIM_RATE_LIMIT_WINDOW_SEC = 60
 _CLAIM_RATE_LIMIT_MAX_ATTEMPTS = 12
 
 
@@ -130,13 +128,13 @@ def _render_qr_svg_data_uri(payload_str: str) -> Optional[str]:
 
 
 def _check_claim_rate_limit(client_key: str) -> None:
-    now = time.monotonic()
-    with _CLAIM_RATE_LIMIT_LOCK:
-        bucket = [ts for ts in _CLAIM_RATE_LIMIT_BUCKETS.get(client_key, []) if now - ts < _CLAIM_RATE_LIMIT_WINDOW_SEC]
-        if len(bucket) >= _CLAIM_RATE_LIMIT_MAX_ATTEMPTS:
-            raise HTTPException(status_code=429, detail="Too many pairing attempts; please wait a minute and try again.")
-        bucket.append(now)
-        _CLAIM_RATE_LIMIT_BUCKETS[client_key] = bucket
+    from app.core.rate_limit import enforce_limit
+
+    enforce_limit(
+        f"device-claim:{client_key}",
+        _CLAIM_RATE_LIMIT_MAX_ATTEMPTS,
+        _CLAIM_RATE_LIMIT_WINDOW_SEC,
+    )
 
 
 def _serialize_device_response(d: Device) -> schemas.DeviceResponse:

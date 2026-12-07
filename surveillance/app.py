@@ -29,10 +29,23 @@ class SurveillanceClaimRequest(BaseModel):
     cloud_url: Optional[str] = Field(default=None, max_length=500)
     pairing_code: Optional[str] = Field(default=None, max_length=64)
     qr_payload: Optional[str] = Field(default=None, max_length=2000)
+    admin_pin: str = ""
 
 
 class SurveillanceResetRequest(BaseModel):
     admin_pin: str = ""
+
+
+def _require_admin_pin(supplied_pin: str, action: str) -> None:
+    expected_pin = os.getenv("SURVEILLANCE_ADMIN_PIN", "").strip()
+    is_prod = os.getenv("APP_ENV", "development").lower() == "production"
+    if is_prod and not expected_pin:
+        raise HTTPException(
+            status_code=403,
+            detail=f"SURVEILLANCE_ADMIN_PIN must be configured in production to {action} this device",
+        )
+    if expected_pin and not hmac.compare_digest((supplied_pin or "").strip(), expected_pin):
+        raise HTTPException(status_code=403, detail="Invalid administrator PIN")
 
 
 @app.get("/")
@@ -68,6 +81,7 @@ def setup_status():
 
 @app.post("/setup/claim")
 def setup_claim(payload: SurveillanceClaimRequest):
+    _require_admin_pin(payload.admin_pin, "pair")
     if sync_engine.device_secret and sync_engine.cloud_url and sync_engine.device_id:
         raise HTTPException(status_code=409, detail="Surveillance device is already provisioned; reset first to re-pair.")
     try:
@@ -85,12 +99,7 @@ def setup_claim(payload: SurveillanceClaimRequest):
 
 @app.post("/setup/reset")
 def setup_reset(payload: SurveillanceResetRequest):
-    expected_pin = os.getenv("SURVEILLANCE_ADMIN_PIN", "").strip()
-    is_prod = os.getenv("APP_ENV", "development").lower() == "production"
-    if is_prod and not expected_pin:
-        raise HTTPException(status_code=403, detail="SURVEILLANCE_ADMIN_PIN must be configured in production to reset this device")
-    if expected_pin and not hmac.compare_digest(payload.admin_pin.strip(), expected_pin):
-        raise HTTPException(status_code=403, detail="Invalid administrator PIN")
+    _require_admin_pin(payload.admin_pin, "reset")
     sync_engine.stop()
     clear_runtime_configuration()
     sync_engine.cloud_url = ""
@@ -132,6 +141,8 @@ def setup_page():
       <input id="cloud_url" placeholder="https://your-cloud-dashboard" />
       <label>8-Character Pairing Code</label>
       <input id="pairing_code" placeholder="K9X4-M2P8" />
+      <label>Admin PIN (required in production)</label>
+      <input id="claim_admin_pin" type="password" placeholder="Admin PIN" />
       <button onclick="claimDevice()">Pair &amp; Verify</button>
     </div>
     <div id="paired-box" style="display:none;">
@@ -164,7 +175,8 @@ def setup_page():
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           cloud_url: document.getElementById('cloud_url').value,
-          pairing_code: document.getElementById('pairing_code').value
+          pairing_code: document.getElementById('pairing_code').value,
+          admin_pin: document.getElementById('claim_admin_pin').value
         })
       });
       const d = await r.json();

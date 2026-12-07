@@ -221,9 +221,6 @@ def apply_user_update(db: Session, user: User, user_data: dict):
 _push_sync_to_all_edges = push_sync_to_all_edges
 _PUSH_SYNC_AVAILABLE = is_edge_sync_available()
 
-# Temporary in-memory session store for live enrollment
-enrollment_sessions = {}
-enrollment_progress = {}
 yunet_detector_instance = None
 
 
