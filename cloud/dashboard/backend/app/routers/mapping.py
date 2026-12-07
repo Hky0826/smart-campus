@@ -135,7 +135,10 @@ def check_ai_health():
 
 @router.get("/roles")
 @router.get("/api/roles")
-def get_roles(db: Session = Depends(get_db)):
+def get_roles(
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_kiosk_or_admin),
+):
     rows = db.query(Role).order_by(Role.role_id.asc()).all()
     return [
         {
@@ -149,7 +152,10 @@ def get_roles(db: Session = Depends(get_db)):
 
 @router.get("/floorplans")
 @router.get("/api/floorplans")
-def get_floorplans(db: Session = Depends(get_db)):
+def get_floorplans(
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_kiosk_or_admin),
+):
     rows = (
         db.query(Floorplan)
         .join(Building, Floorplan.building_id == Building.building_id)
@@ -204,7 +210,11 @@ def get_global_nodes(
 
 @router.get("/map-data/{floorplan_id}")
 @router.get("/api/map-data/{floorplan_id}")
-def get_map_data(floorplan_id: int, db: Session = Depends(get_db)):
+def get_map_data(
+    floorplan_id: int,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_kiosk_or_admin),
+):
     fp = (
         db.query(Floorplan)
         .options(joinedload(Floorplan.building))

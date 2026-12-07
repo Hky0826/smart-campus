@@ -120,6 +120,13 @@ def test_env(tmp_path, monkeypatch):
     from app.core.security import get_current_admin
     app.dependency_overrides[get_current_admin] = fake_admin
 
+    def fake_kiosk_or_admin(request: Request):
+        if request.headers.get("x-api-key") == "test-kiosk-key":
+            return None
+        fake_admin(request)
+
+    app.dependency_overrides[mapping.verify_kiosk_or_admin] = fake_kiosk_or_admin
+
     client = TestClient(app)
     yield SimpleNamespace(client=client, db=db, fp1=fp1, fp2=fp2, nodes=(n_lobby, n_lift1, n_lift2, n_staff))
     db.close()
@@ -127,10 +134,17 @@ def test_env(tmp_path, monkeypatch):
 
 def test_auth_enforcement_and_public_reads(test_env):
     c = test_env.client
-    # Public reads succeed without admin
-    assert c.get("/api/mapping/floorplans").status_code == 200
-    assert c.get("/api/mapping/roles").status_code == 200
-    assert c.get("/api/mapping-notification/api/floorplans").status_code == 200
+    # Unauthenticated reads on protected mapping metadata routes are rejected
+    assert c.get("/api/mapping/floorplans").status_code == 401
+    assert c.get("/api/mapping/roles").status_code == 401
+    assert c.get(f"/api/mapping/map-data/{test_env.fp1.floorplan_id}").status_code == 401
+    assert c.get("/api/mapping-notification/api/floorplans").status_code == 401
+
+    # Admin and kiosk callers succeed
+    assert c.get("/api/mapping/floorplans", headers={"X-Test-Admin": "1"}).status_code == 200
+    assert c.get("/api/mapping/roles", headers={"x-api-key": "test-kiosk-key"}).status_code == 200
+    assert c.get(f"/api/mapping/map-data/{test_env.fp1.floorplan_id}", headers={"X-Test-Admin": "1"}).status_code == 200
+    assert c.get("/api/mapping-notification/api/floorplans", headers={"X-Test-Admin": "1"}).status_code == 200
 
     # Protected routes reject unauthenticated callers
     assert c.get("/api/mapping/global-nodes").status_code == 401
@@ -208,7 +222,7 @@ def test_map_data_atomic_save_and_transition_validation(test_env):
     )
     assert resp.status_code == 200
 
-    loaded = c.get(f"/api/mapping/map-data/{test_env.fp1.floorplan_id}").json()
+    loaded = c.get(f"/api/mapping/map-data/{test_env.fp1.floorplan_id}", headers={"X-Test-Admin": "1"}).json()
     labels = {n["room_label"] for n in loaded["nodes"]}
     assert "Info Desk" in labels
     assert any(n["node_id"] == n_lobby.node_id and n["coord_x"] == 110.0 for n in loaded["nodes"])
