@@ -4,11 +4,11 @@ fastapi==0.139.0
 uvicorn[standard]==0.50.0
 python-multipart==0.0.32
 python-dotenv==1.2.2
-Pillow==12.3.0
+Pillow==13.0.0
 pydantic[email]==2.13.4
-PyJWT==2.13.0
+PyJWT==2.15.1
 bcrypt==5.0.0
-cryptography==49.0.0
+cryptography==51.0.1
 SQLAlchemy==2.0.51
 mysql-connector-python==9.7.0
 requests==2.34.2
@@ -18,5 +18,5 @@ google-cloud-texttospeech==2.33.0
 numpy==2.5.1
 opencv-python==4.11.0.86
 onnxruntime==1.27.0
-torch==2.12.1
+torch==2.15.0
 timm==1.0.24

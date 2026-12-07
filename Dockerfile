@@ -44,7 +44,7 @@ RUN groupadd --system appuser && \
 # 1. Install Python Backend Dependencies
 COPY cloud/requirements.txt ./cloud/requirements.txt
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu && \
+    pip install --no-cache-dir torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir -r cloud/requirements.txt
 
 # 2. Copy Application Source Code (Central Server + Shared Edge Common + In-Process AI Services)
