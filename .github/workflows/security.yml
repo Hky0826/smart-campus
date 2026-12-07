@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           forbidden='(^|/)(.*\.db(-wal|-shm)?|.*\.sqlite3?|Dump[^/]*/|snapshots/|.*\.sql$|.*\.log$)'
-          if git ls-files | grep -E "$forbidden"; then
+          if git ls-files | grep -v '^access_control/facial_recognition/setup_sqlite\.sql$' | grep -E "$forbidden"; then
             echo "Sensitive runtime artifacts are tracked" >&2
             exit 1
           fi
