@@ -97,6 +97,7 @@ class SurveillanceUserRepository:
                     CREATE TABLE IF NOT EXISTS device_surveillance_logs (
                         log_id INTEGER PRIMARY KEY AUTOINCREMENT,
                         sync_key TEXT UNIQUE NOT NULL,
+                        camera_device_id TEXT,
                         user_id INTEGER,
                         recognition_status TEXT NOT NULL,
                         confidence_score REAL,
@@ -167,6 +168,7 @@ class SurveillanceUserRepository:
                     CREATE TABLE IF NOT EXISTS device_surveillance_clips (
                         clip_id INTEGER PRIMARY KEY AUTOINCREMENT,
                         sync_key TEXT UNIQUE NOT NULL,
+                        camera_device_id TEXT,
                         start_time TEXT NOT NULL,
                         end_time TEXT NOT NULL,
                         duration_seconds REAL NOT NULL DEFAULT 0,
@@ -185,6 +187,11 @@ class SurveillanceUserRepository:
                     )
                     """
                 )
+                # Idempotent upgrade for existing SQLite databases created before hub mode
+                for tbl in ("device_surveillance_logs", "device_surveillance_clips"):
+                    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                    if "camera_device_id" not in cols:
+                        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN camera_device_id TEXT")
                 conn.commit()
                 logger.info("Initialized surveillance database schema at %s", self.db_path)
             except Exception:
@@ -251,6 +258,7 @@ class SurveillanceUserRepository:
         bbox: Optional[Any] = None,
         image_path: Optional[str] = None,
         timestamp: Optional[str] = None,
+        camera_device_id: Optional[str] = None,
     ) -> int:
         """Buffers a surveillance recognition event into SQLite device_surveillance_logs."""
         import datetime
@@ -280,12 +288,13 @@ class SurveillanceUserRepository:
                 cursor.execute(
                     """
                     INSERT INTO device_surveillance_logs (
-                        sync_key, user_id, recognition_status, confidence_score,
+                        sync_key, camera_device_id, user_id, recognition_status, confidence_score,
                         matched_template, face_count, bbox, timestamp, image_path, sync_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                     """,
                     (
                         generate_sync_key(),
+                        camera_device_id,
                         normalized_user_id,
                         recognition_status.upper(),
                         confidence_score,
@@ -358,7 +367,7 @@ class SurveillanceUserRepository:
             try:
                 rows = conn.execute(
                     """
-                    SELECT log_id, sync_key, user_id, recognition_status, confidence_score,
+                    SELECT log_id, sync_key, camera_device_id, user_id, recognition_status, confidence_score,
                            matched_template, face_count, bbox, timestamp, image_path
                     FROM device_surveillance_logs
                     WHERE sync_status = 0
@@ -378,6 +387,7 @@ class SurveillanceUserRepository:
                         {
                             "log_id": row["log_id"],
                             "sync_key": row["sync_key"],
+                            "camera_device_id": row["camera_device_id"],
                             "user_id": row["user_id"],
                             "recognition_status": row["recognition_status"],
                             "confidence_score": row["confidence_score"],
@@ -499,22 +509,24 @@ class SurveillanceUserRepository:
             finally:
                 conn.close()
 
-    def enqueue_clip(self, clip: Any) -> None:
+    def enqueue_clip(self, clip: Any, camera_device_id: Optional[str] = None) -> None:
         """Queue a finalized MP4 clip for store-and-forward cloud upload."""
+        resolved_cam_id = camera_device_id or getattr(clip, "camera_device_id", None)
         with self.lock:
             conn = self._connect()
             try:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO device_surveillance_clips (
-                        sync_key, start_time, end_time, duration_seconds,
+                        sync_key, camera_device_id, start_time, end_time, duration_seconds,
                         file_path, thumbnail_path, file_size_bytes, fps,
                         resolution, person_count, recognized_count, has_unknown,
                         trigger_type, appearances_json, sync_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                     """,
                     (
                         clip.sync_key,
+                        resolved_cam_id,
                         clip.start_time,
                         clip.end_time,
                         float(clip.duration_seconds),

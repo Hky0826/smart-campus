@@ -52,6 +52,7 @@ def _require_admin_pin(supplied_pin: str, action: str) -> None:
 def root():
     return {
         "service": "Surveillance Service Daemon",
+        "mode": config.mode,
         "models": {
             "person_detector": "YOLOX-M",
             "face_detector": "YuNet",
@@ -71,6 +72,7 @@ def setup_status():
         "success": True,
         "setup_complete": provisioned,
         "first_time_setup": not provisioned,
+        "mode": config.mode,
         "device_id": sync_engine.device_id,
         "device_name": sync_engine.device_name,
         "cloud_url": sync_engine.cloud_url,

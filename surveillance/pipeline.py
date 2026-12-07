@@ -55,8 +55,10 @@ class SurveillancePipeline:
         matcher: Optional[TemplateMatcher] = None,
         tracker: Optional[ByteTracker] = None,
         identity_manager: Optional[IdentityManager] = None,
+        camera_device_id: Optional[str] = None,
     ) -> None:
         self.config = config or SurveillanceConfig()
+        self.camera_device_id = (camera_device_id or "").strip() or None
         self.person_detector = person_detector
         self.face_detector = face_detector
         self.embedder = embedder
@@ -380,16 +382,19 @@ class SurveillancePipeline:
             image_path = self._save_snapshot(frame, bbox, identity_rec, timestamp)
 
         try:
-            log_id = self.repository.log_surveillance_event(
-                user_id=identity_rec.user_id,
-                recognition_status="RECOGNIZED",
-                confidence_score=identity_rec.similarity,
-                matched_template=identity_rec.matched_template,
-                face_count=1,
-                bbox=bbox,
-                image_path=image_path,
-                timestamp=timestamp,
-            )
+            log_kwargs: Dict[str, Any] = {
+                "user_id": identity_rec.user_id,
+                "recognition_status": "RECOGNIZED",
+                "confidence_score": identity_rec.similarity,
+                "matched_template": identity_rec.matched_template,
+                "face_count": 1,
+                "bbox": bbox,
+                "image_path": image_path,
+                "timestamp": timestamp,
+            }
+            if self.camera_device_id is not None:
+                log_kwargs["camera_device_id"] = self.camera_device_id
+            log_id = self.repository.log_surveillance_event(**log_kwargs)
             identity_rec.event_logged = True
             identity_rec.logged_log_id = log_id
             identity_rec.logged_similarity = identity_rec.similarity
@@ -421,7 +426,12 @@ class SurveillancePipeline:
             snap_dir = Path(self.config.snapshot_dir) / datetime.now(timezone.utc).strftime("%Y%m%d")
             snap_dir.mkdir(parents=True, exist_ok=True)
             safe_ts = timestamp.replace("-", "").replace(":", "").replace(".", "").replace("+", "")
-            filename = f"{safe_ts}_track_{identity_rec.track_id}_user_{identity_rec.user_id}.jpg"
+            cam_prefix = (
+                "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in self.camera_device_id)[:32] + "_"
+                if self.camera_device_id
+                else ""
+            )
+            filename = f"{cam_prefix}{safe_ts}_track_{identity_rec.track_id}_user_{identity_rec.user_id}.jpg"
             file_path = snap_dir / filename
             if cv2.imwrite(str(file_path), crop):
                 return str(file_path)
@@ -431,17 +441,17 @@ class SurveillancePipeline:
         return None
 
 
-def build_surveillance_pipeline(config: Optional[SurveillanceConfig] = None) -> SurveillancePipeline:
-    """Builds SurveillancePipeline with config and models."""
+def load_shared_models(
+    config: Optional[SurveillanceConfig] = None,
+) -> Tuple[YOLOXPersonDetector, Any, AuraFaceEmbedder]:
+    """Load the Hailo person detector, face detector, and face embedder once for reuse."""
     cfg = config or SurveillanceConfig()
-    repository = SurveillanceUserRepository(cfg.database_path)
-
     person_detector = YOLOXPersonDetector(
         hef_path=cfg.person_detector_model_path,
         confidence_threshold=cfg.person_detection_threshold,
     )
     if "scrfd" in cfg.face_detector_model_path.name.lower():
-        face_detector = SCRFDFaceDetector(
+        face_detector: Any = SCRFDFaceDetector(
             hef_path=cfg.face_detector_model_path,
             confidence_threshold=cfg.face_detection_threshold,
         )
@@ -453,6 +463,18 @@ def build_surveillance_pipeline(config: Optional[SurveillanceConfig] = None) -> 
     embedder = AuraFaceEmbedder(
         hef_path=cfg.face_embedder_model_path,
     )
+    return person_detector, face_detector, embedder
+
+
+def build_surveillance_pipeline(
+    config: Optional[SurveillanceConfig] = None,
+    *,
+    camera_device_id: Optional[str] = None,
+) -> SurveillancePipeline:
+    """Builds SurveillancePipeline with config and models."""
+    cfg = config or SurveillanceConfig()
+    repository = SurveillanceUserRepository(cfg.database_path, encryption_key=cfg.database_encryption_key)
+    person_detector, face_detector, embedder = load_shared_models(cfg)
 
     return SurveillancePipeline(
         person_detector=person_detector,
@@ -460,6 +482,7 @@ def build_surveillance_pipeline(config: Optional[SurveillanceConfig] = None) -> 
         embedder=embedder,
         repository=repository,
         config=cfg,
+        camera_device_id=camera_device_id,
     )
 
 
@@ -523,6 +546,17 @@ def main() -> None:
     from .utils.logging import configure_logging
 
     parser = argparse.ArgumentParser(description="Run surveillance monitoring pipeline")
+    parser.add_argument(
+        "--mode",
+        choices=["standalone", "hub"],
+        default=None,
+        help="Operating mode: 'standalone' (1 processor = 1 camera, default) or 'hub' (1 processor = N cameras)",
+    )
+    parser.add_argument(
+        "--cameras-config",
+        default=None,
+        help="Path to local JSON cameras config file for hub mode (fallback/offline override)",
+    )
     parser.add_argument("--camera", default=None, help="Camera index, 'adb' (Android Camera2), HTTP/RTSP URL, or video file")
     parser.add_argument("--database", default=None, help="SQLite database path")
     display_group = parser.add_mutually_exclusive_group()
@@ -530,8 +564,8 @@ def main() -> None:
         "--display",
         dest="display",
         action="store_true",
-        default=True,
-        help="Show OpenCV camera window with overlays (default)",
+        default=None,
+        help="Show OpenCV window with overlays (default on in standalone, off in hub mode)",
     )
     display_group.add_argument(
         "--no-display",
@@ -548,11 +582,31 @@ def main() -> None:
     args = parser.parse_args()
 
     defaults = SurveillanceConfig()
+    resolved_mode = (args.mode or defaults.mode or "standalone").strip().lower()
+    if resolved_mode not in {"standalone", "hub"}:
+        resolved_mode = "standalone"
+    show_display = args.display if args.display is not None else (resolved_mode != "hub")
+
     config = SurveillanceConfig(
+        mode=resolved_mode,
+        cameras_config_path=(
+            Path(args.cameras_config).expanduser() if args.cameras_config else defaults.cameras_config_path
+        ),
         camera=args.camera or defaults.camera,
         database_path=Path(args.database).expanduser() if args.database else defaults.database_path,
     )
     configure_logging(config.log_level)
+
+    if resolved_mode == "hub":
+        from .hub import run_surveillance_hub
+
+        run_surveillance_hub(
+            config,
+            display=bool(show_display),
+            window_name=args.window_name,
+            mirror=bool(args.mirror),
+        )
+        return
 
     pipeline = build_surveillance_pipeline(config)
     camera = CameraReader(config.camera, swap_rb=args.swap_rb)
@@ -585,7 +639,7 @@ def main() -> None:
     if sync_engine.ws_client is not None:
         sync_engine.ws_client._on_surveillance_action = _handle_surveillance_action
 
-    worker = _AsyncInferenceWorker(pipeline) if args.display else None
+    worker = _AsyncInferenceWorker(pipeline) if show_display else None
     if worker is not None:
         worker.start()
 
@@ -619,7 +673,7 @@ def main() -> None:
             inst_fps = 1.0 / dt
             cam_fps = inst_fps if cam_fps == 0.0 else (0.8 * cam_fps + 0.2 * inst_fps)
 
-            if args.display and worker is not None:
+            if show_display and worker is not None:
                 worker.submit(frame)
                 result, ai_fps = worker.latest()
                 hud = f"LIVE {cam_fps:.1f} FPS | AI {ai_fps:.1f} FPS | Persons: {result.get('person_count', 0)}"
@@ -686,7 +740,7 @@ def main() -> None:
             worker.stop()
         sync_engine.stop()
         camera.release()
-        if args.display:
+        if show_display:
             close_display()
 
 

@@ -76,6 +76,7 @@ class DeviceTypeEnum(str, Enum):
     CLASSROOM = "CLASSROOM"
     OFFICE = "OFFICE"
     SURVEILLANCE_CAM = "SURVEILLANCE_CAM"
+    SURVEILLANCE_HUB = "SURVEILLANCE_HUB"
     OTHER = "OTHER"
 
 class CourseLevelEnum(str, Enum):
@@ -518,6 +519,8 @@ class DeviceCreate(BaseSchema):
     device_name: str
     node_id: int
     device_type: DeviceTypeEnum
+    parent_device_id: Optional[str] = None
+    stream_source: Optional[str] = Field(default=None, max_length=1000)
     ip_address: Optional[str] = None
     is_active: bool = True
     allowed_role_ids: Optional[List[int]] = Field(default_factory=list)
@@ -526,11 +529,18 @@ class DeviceUpdate(BaseSchema):
     device_name: Optional[str] = None
     node_id: Optional[int] = None
     device_type: Optional[DeviceTypeEnum] = None
+    parent_device_id: Optional[str] = None
+    stream_source: Optional[str] = Field(default=None, max_length=1000)
     ip_address: Optional[str] = None
     is_active: Optional[bool] = None
     allowed_role_ids: Optional[List[int]] = None
 
 class DeviceResponse(DeviceBase):
+    parent_device_id: Optional[str] = None
+    parent_device_name: Optional[str] = None
+    has_stream_source: bool = False
+    stream_source_masked: Optional[str] = None
+    managed_camera_count: int = 0
     last_heartbeat: Optional[datetime.datetime] = None
     installed_at: datetime.datetime
     # Returned only by the provisioning endpoint, never persisted in the

@@ -24,7 +24,14 @@ import requests
 from app.core.database import get_db
 from app.core.config import settings
 from app.core.audit import record_audit
-from app.core.device_auth import generate_device_secret, encrypt_device_secret, require_signed_device_request, bind_device_id
+from app.core.device_auth import (
+    generate_device_secret,
+    encrypt_device_secret,
+    decrypt_device_secret,
+    mask_stream_source,
+    require_signed_device_request,
+    bind_device_id,
+)
 from app.core.private_storage import safe_existing_path
 from app.core.security import verify_super_admin, verify_system_admin, get_current_admin
 from app.models.models import (
@@ -49,6 +56,7 @@ from app.services.edge_sync import (
     push_access_config_to_edge,
     push_device_command_to_edge,
     push_door_mode_to_edge,
+    push_hub_cameras_update,
     push_remote_unlock_to_edge,
     push_rotate_secret_to_edge,
     push_sync_to_all_edges,
@@ -142,12 +150,62 @@ def _serialize_device_response(d: Device) -> schemas.DeviceResponse:
     resp = schemas.DeviceResponse.model_validate(d)
     resp.allowed_role_ids = [r.role_id for r in d.device_rbac]
     resp.ws_connected = bool(is_device_ws_connected(d.device_id)) if callable(is_device_ws_connected) else False
+    resp.parent_device_id = getattr(d, "parent_device_id", None)
+    parent = getattr(d, "parent_device", None)
+    resp.parent_device_name = parent.device_name if parent is not None else None
+    raw_cipher = getattr(d, "stream_source_ciphertext", None)
+    resp.has_stream_source = bool(raw_cipher)
+    if raw_cipher:
+        try:
+            resp.stream_source_masked = mask_stream_source(decrypt_device_secret(raw_cipher))
+        except Exception:
+            resp.stream_source_masked = "***"
+    else:
+        resp.stream_source_masked = None
+    managed = getattr(d, "managed_cameras", None) or []
+    resp.managed_camera_count = sum(1 for c in managed if getattr(c, "is_active", True))
     if d.telemetry_json:
         try:
             resp.telemetry = json.loads(d.telemetry_json)
         except Exception:
             resp.telemetry = None
     return resp
+
+
+def _notify_hub_cameras_changed(db: Session, hub_device_id: Optional[str]) -> None:
+    """Push the refreshed managed-cameras list to an online Surveillance Hub over WebSocket."""
+    if not hub_device_id or not callable(push_hub_cameras_update):
+        return
+    children = (
+        db.query(Device)
+        .filter(
+            Device.parent_device_id == hub_device_id,
+            Device.device_type == "SURVEILLANCE_CAM",
+        )
+        .order_by(Device.device_name.asc())
+        .all()
+    )
+    payload_list = []
+    for child in children:
+        decrypted_src = None
+        if child.stream_source_ciphertext:
+            try:
+                decrypted_src = decrypt_device_secret(child.stream_source_ciphertext)
+            except Exception:
+                decrypted_src = None
+        payload_list.append(
+            {
+                "device_id": child.device_id,
+                "device_name": child.device_name,
+                "node_id": child.node_id,
+                "stream_source": decrypted_src,
+                "is_active": bool(child.is_active),
+            }
+        )
+    try:
+        push_hub_cameras_update(hub_device_id, payload_list)
+    except Exception:
+        pass
 
 
 def _attach_pairing_bundle(resp: schemas.DeviceResponse, pairing_code: str, expires_at: datetime, request: Optional[Request]) -> None:

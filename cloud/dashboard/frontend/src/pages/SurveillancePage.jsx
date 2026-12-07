@@ -31,11 +31,14 @@ export function SurveillancePage() {
   const activeTab = VALID_SECTIONS.has(section) ? section : 'live';
   const setActiveTab = (next) => navigate(`/dashboard/surveillance/${next}`);
 
-  // Surveillance Camera provisioning, pairing & deletion state
+  // Surveillance Camera & Hub provisioning, pairing & deletion state
   const [createCamOpen, setCreateCamOpen] = useState(false);
+  const [newCamMode, setNewCamMode] = useState('STANDALONE'); // 'STANDALONE' | 'HUB' | 'HUB_CAMERA'
   const [newCamName, setNewCamName] = useState('');
   const [newCamNodeId, setNewCamNodeId] = useState('');
   const [newCamIp, setNewCamIp] = useState('');
+  const [newCamParentHubId, setNewCamParentHubId] = useState('');
+  const [newCamStreamSource, setNewCamStreamSource] = useState('');
   const [savingCam, setSavingCam] = useState(false);
   const [pairingDetails, setPairingDetails] = useState(null);
   const [deleteCamTarget, setDeleteCamTarget] = useState(null);
@@ -95,12 +98,21 @@ export function SurveillancePage() {
   const allCameras = camerasData?.cameras || [];
   const surveillanceCameras = camerasData?.surveillance_cameras || [];
   const accessControlCameras = camerasData?.access_control_cameras || [];
+  const surveillanceHubs = camerasData?.surveillance_hubs || [];
   const summary = camerasData?.summary || {
     total: 0,
     online: 0,
     surveillance_count: 0,
     access_control_count: 0,
+    hub_count: 0,
+    hubs_online: 0,
     total_on_screen: 0,
+  };
+
+  const openProvisionModal = (mode = 'STANDALONE', preselectedHubId = '') => {
+    setNewCamMode(mode);
+    setNewCamParentHubId(preselectedHubId || (surveillanceHubs[0]?.device_id || ''));
+    setCreateCamOpen(true);
   };
 
   // Default history camera selection when cameras load
@@ -314,15 +326,26 @@ export function SurveillancePage() {
     e.preventDefault();
     setSavingCam(true);
     try {
-      const created = await cloudApi.post('/api/infra/devices', {
+      const isHub = newCamMode === 'HUB';
+      const isHubCamera = newCamMode === 'HUB_CAMERA';
+      const payload = {
         device_name: newCamName.trim(),
-        device_type: 'SURVEILLANCE_CAM',
+        device_type: isHub ? 'SURVEILLANCE_HUB' : 'SURVEILLANCE_CAM',
         node_id: parseInt(newCamNodeId, 10),
-        ip_address: newCamIp.trim() || null,
+        ip_address: isHubCamera ? null : (newCamIp.trim() || null),
+        parent_device_id: isHubCamera ? newCamParentHubId : null,
+        stream_source: isHubCamera ? newCamStreamSource.trim() : null,
         is_active: true,
-      });
-      toast.success(`Provisioned surveillance camera ${created.device_name}.`);
-      if (created.pairing_code || created.provisioned_secret) {
+      };
+      const created = await cloudApi.post('/api/infra/devices', payload);
+      toast.success(
+        isHub
+          ? `Provisioned processing hub ${created.device_name}.`
+          : isHubCamera
+            ? `Attached camera ${created.device_name} to hub.`
+            : `Provisioned surveillance camera ${created.device_name}.`
+      );
+      if (!isHubCamera && (created.pairing_code || created.provisioned_secret)) {
         setPairingDetails({
           device_id: created.device_id,
           device_name: created.device_name,
@@ -338,11 +361,12 @@ export function SurveillancePage() {
       setNewCamName('');
       setNewCamNodeId('');
       setNewCamIp('');
+      setNewCamStreamSource('');
       refetchCameras();
       refetchStorage();
       queryClient.invalidateQueries({ queryKey: ['devices'] });
     } catch (err) {
-      toast.error(err.message || 'Failed to provision surveillance camera.');
+      toast.error(err.message || 'Failed to provision surveillance device.');
     } finally {
       setSavingCam(false);
     }
@@ -555,11 +579,11 @@ export function SurveillancePage() {
       )}
 
       {activeTab === 'cameras' && (
-        <CamerasFleetSection handleIssueCamPairingCode={handleIssueCamPairingCode} handlePurgeClips={handlePurgeClips} loadingStorage={loadingStorage} navigate={navigate} purgeResult={purgeResult} purging={purging} refetchCameras={refetchCameras} refetchStorage={refetchStorage} setActiveTab={setActiveTab} setCreateCamOpen={setCreateCamOpen} setDeleteCamTarget={setDeleteCamTarget} setHistoryCameraId={setHistoryCameraId} storageStats={storageStats} surveillanceCameras={surveillanceCameras} />
+        <CamerasFleetSection handleIssueCamPairingCode={handleIssueCamPairingCode} handlePurgeClips={handlePurgeClips} loadingStorage={loadingStorage} navigate={navigate} openProvisionModal={openProvisionModal} purgeResult={purgeResult} purging={purging} refetchCameras={refetchCameras} refetchStorage={refetchStorage} setActiveTab={setActiveTab} setCreateCamOpen={setCreateCamOpen} setDeleteCamTarget={setDeleteCamTarget} setHistoryCameraId={setHistoryCameraId} storageStats={storageStats} surveillanceCameras={surveillanceCameras} surveillanceHubs={surveillanceHubs} />
       )}
 
       {createCamOpen && (
-        <ProvisionCameraModal campusNodes={campusNodes} handleCreateSurveillanceCamera={handleCreateSurveillanceCamera} newCamIp={newCamIp} newCamName={newCamName} newCamNodeId={newCamNodeId} savingCam={savingCam} setCreateCamOpen={setCreateCamOpen} setNewCamIp={setNewCamIp} setNewCamName={setNewCamName} setNewCamNodeId={setNewCamNodeId} />
+        <ProvisionCameraModal campusNodes={campusNodes} handleCreateSurveillanceCamera={handleCreateSurveillanceCamera} newCamIp={newCamIp} newCamMode={newCamMode} newCamName={newCamName} newCamNodeId={newCamNodeId} newCamParentHubId={newCamParentHubId} newCamStreamSource={newCamStreamSource} savingCam={savingCam} setCreateCamOpen={setCreateCamOpen} setNewCamIp={setNewCamIp} setNewCamMode={setNewCamMode} setNewCamName={setNewCamName} setNewCamNodeId={setNewCamNodeId} setNewCamParentHubId={setNewCamParentHubId} setNewCamStreamSource={setNewCamStreamSource} surveillanceHubs={surveillanceHubs} />
       )}
 
       <DevicePairingModal

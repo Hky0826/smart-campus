@@ -81,3 +81,8 @@ def push_door_mode_to_edge(*args: Any, **kwargs: Any) -> Any:
 def push_device_command_to_edge(*args: Any, **kwargs: Any) -> Any:
     fn = _require_helper("push_device_command_to_edge")
     return fn(*args, **kwargs) if fn is not None else False
+
+
+def push_hub_cameras_update(*args: Any, **kwargs: Any) -> Any:
+    fn = _require_helper("push_hub_cameras_update")
+    return fn(*args, **kwargs) if fn is not None else False

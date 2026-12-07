@@ -118,6 +118,8 @@ def claim_surveillance_device(
     device_id = str(claimed["device_id"])
     device_secret = str(claimed["device_secret"])
     device_name = str(claimed.get("device_name") or (sync_engine.device_name if sync_engine else "Surveillance Camera"))
+    claimed_type = str(claimed.get("device_type") or "").strip().upper()
+    resolved_mode = "hub" if claimed_type == "SURVEILLANCE_HUB" else "standalone"
 
     # Verify HMAC credentials against cloud before persisting & marking complete
     verify_url = f"{resolved_url}/api/sync/downstream/user-ids"
@@ -136,6 +138,7 @@ def claim_surveillance_device(
         device_id=device_id,
         device_secret=device_secret,
         device_name=device_name,
+        mode=resolved_mode,
     )
 
     if sync_engine is not None:
@@ -157,6 +160,8 @@ def claim_surveillance_device(
         "setup_complete": True,
         "device_id": device_id,
         "device_name": device_name,
+        "device_type": claimed_type or "SURVEILLANCE_CAM",
+        "mode": resolved_mode,
         "cloud_url": resolved_url,
     }
 
@@ -260,12 +265,14 @@ class DownstreamSyncWorker:
         poll_interval_sec: int = 30,
         device_id: str = "",
         device_secret: str = "",
+        on_cameras_updated: Optional[Any] = None,
     ) -> None:
         self.repository = repository
         self.cloud_url = cloud_url.rstrip("/")
         self.device_id = device_id
         self.device_secret = device_secret.strip()
         self.poll_interval = poll_interval_sec
+        self._on_cameras_updated = on_cameras_updated
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_synced_at: Optional[str] = None
@@ -355,6 +362,13 @@ class DownstreamSyncWorker:
             if deleted_ids:
                 self.repository.delete_users_locally(deleted_ids)
 
+            managed_cameras = data.get("managed_cameras")
+            if managed_cameras is not None and callable(self._on_cameras_updated):
+                try:
+                    self._on_cameras_updated(managed_cameras)
+                except Exception:
+                    logger.exception("Failed applying managed_cameras update from downstream delta")
+
             timestamp = data.get("timestamp")
             if timestamp:
                 self._last_synced_at = str(timestamp)
@@ -379,6 +393,7 @@ class UpstreamSyncClient:
         local_port: int = 8002,
         log_push_interval_sec: int = 60,
         device_secret: str = "",
+        camera_health_fn: Optional[Any] = None,
     ) -> None:
         self.repository = repository
         self.cloud_url = cloud_url.rstrip("/")
@@ -388,6 +403,7 @@ class UpstreamSyncClient:
         self.device_secret = device_secret.strip()
         self.local_port = local_port
         self.log_push_interval = log_push_interval_sec
+        self.camera_health_fn = camera_health_fn
         self.is_online = False
         self._stop_event = threading.Event()
         self._heartbeat_thread: Optional[threading.Thread] = None
@@ -437,6 +453,13 @@ class UpstreamSyncClient:
             "ws_connected": bool(getattr(self, "ws_status_fn", lambda: False)()),
             "device_utc_time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
+        if callable(self.camera_health_fn):
+            try:
+                cam_health = self.camera_health_fn()
+                if cam_health is not None:
+                    payload["cameras"] = cam_health
+            except Exception:
+                logger.debug("Could not gather hub camera health metrics for heartbeat", exc_info=True)
         try:
             response = _signed_request(
                 method="POST",
@@ -503,9 +526,10 @@ class UpstreamSyncClient:
                 appearances = json.loads(clip.get("appearances_json") or "[]")
             except Exception:
                 appearances = []
+            target_device_id = str(clip.get("camera_device_id") or "").strip() or self.device_id
             payload = {
                 "sync_key": clip["sync_key"],
-                "device_id": self.device_id,
+                "device_id": target_device_id,
                 "start_time": clip["start_time"],
                 "end_time": clip["end_time"],
                 "duration_seconds": float(clip.get("duration_seconds") or 0.0),
@@ -552,11 +576,12 @@ class UpstreamSyncClient:
         log_id_mapping = {}
         for index, log in enumerate(pending_logs):
             image_b64, image_filename = self._read_image_payload(log.get("image_path"))
+            target_device_id = str(log.get("camera_device_id") or "").strip() or self.device_id
             payload_logs.append(
                 {
                     "sync_key": log["sync_key"],
                     "user_id": log["user_id"],
-                    "device_id": self.device_id,
+                    "device_id": target_device_id,
                     "recognition_status": log["recognition_status"],
                     "confidence_score": log["confidence_score"],
                     "matched_template": log["matched_template"],
@@ -660,6 +685,7 @@ class SurveillanceWebSocketClient:
         on_trigger_sync,
         on_rotate_secret=None,
         on_surveillance_action=None,
+        on_cameras_updated=None,
     ) -> None:
         self.cloud_url = cloud_url.rstrip("/")
         self.device_id = device_id
@@ -667,17 +693,78 @@ class SurveillanceWebSocketClient:
         self._on_trigger_sync = on_trigger_sync
         self._on_rotate_secret = on_rotate_secret
         self._on_surveillance_action = on_surveillance_action
+        self._on_cameras_updated = on_cameras_updated
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._ws_lock = threading.Lock()
         self._active_ws: Any = None
         self.connected = False
-        self.streaming_active = False
+        # Per-camera stream subscriptions: camera_device_id -> {"fps": float, "width": int}
+        self._stream_targets: Dict[str, Dict[str, Any]] = {}
         self.stream_fps: float = 5.0
         self.stream_width: int = 640
 
-    def send_live_frame(self, payload: Dict[str, Any]) -> bool:
+    @property
+    def streaming_active(self) -> bool:
+        with self._ws_lock:
+            return bool(self._stream_targets)
+
+    @streaming_active.setter
+    def streaming_active(self, value: bool) -> None:
+        with self._ws_lock:
+            if value:
+                self._stream_targets.setdefault(self.device_id, {"fps": self.stream_fps, "width": self.stream_width})
+            else:
+                self._stream_targets.clear()
+
+    def is_camera_streaming(self, camera_device_id: Optional[str] = None) -> bool:
+        target = str(camera_device_id or self.device_id).strip()
+        with self._ws_lock:
+            return target in self._stream_targets
+
+    def get_stream_params(self, camera_device_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        target = str(camera_device_id or self.device_id).strip()
+        with self._ws_lock:
+            params = self._stream_targets.get(target)
+            return dict(params) if params is not None else None
+
+    def handle_control_message(self, msg: Dict[str, Any]) -> None:
+        """Process one decoded JSON control message from the cloud WebSocket."""
+        msg_type = msg.get("type")
+        if msg_type in {"trigger_sync", "deactivate"}:
+            threading.Thread(target=self._on_trigger_sync, daemon=True).start()
+        elif msg_type == "rotate_secret" and msg.get("device_secret") and callable(self._on_rotate_secret):
+            new_secret = str(msg["device_secret"]).strip()
+            if len(new_secret) >= 32:
+                self._on_rotate_secret(new_secret)
+                self.device_secret = new_secret
+        elif msg_type == "start_stream":
+            target_cam = str(msg.get("camera_device_id") or self.device_id).strip()
+            fps = max(1.0, min(15.0, float(msg.get("fps") or 5.0)))
+            width = max(320, min(1280, int(msg.get("width") or 640)))
+            with self._ws_lock:
+                self._stream_targets[target_cam] = {"fps": fps, "width": width}
+            self.stream_fps = fps
+            self.stream_width = width
+        elif msg_type == "stop_stream":
+            target_cam = str(msg.get("camera_device_id") or self.device_id).strip()
+            with self._ws_lock:
+                self._stream_targets.pop(target_cam, None)
+        elif msg_type == "cameras_config_update" and callable(self._on_cameras_updated):
+            cameras = msg.get("cameras")
+            if isinstance(cameras, list):
+                threading.Thread(target=self._on_cameras_updated, args=(cameras,), daemon=True).start()
+        elif msg_type in {"manual_record", "take_snapshot"} and callable(self._on_surveillance_action):
+            threading.Thread(
+                target=self._on_surveillance_action,
+                args=(msg_type, msg),
+                daemon=True,
+            ).start()
+
+    def send_live_frame(self, payload: Dict[str, Any], camera_device_id: Optional[str] = None) -> bool:
         """Push a live JPEG frame + on-screen detections payload over the active WebSocket."""
+        if camera_device_id and "camera_device_id" not in payload:
+            payload = {**payload, "camera_device_id": camera_device_id}
         with self._ws_lock:
             ws = self._active_ws
             if ws is None or not self.connected:
@@ -744,33 +831,14 @@ class SurveillanceWebSocketClient:
                             msg = json.loads(raw)
                         except Exception:
                             continue
-                        msg_type = msg.get("type")
-                        if msg_type in {"trigger_sync", "deactivate"}:
-                            threading.Thread(target=self._on_trigger_sync, daemon=True).start()
-                        elif msg_type == "rotate_secret" and msg.get("device_secret") and callable(self._on_rotate_secret):
-                            new_secret = str(msg["device_secret"]).strip()
-                            if len(new_secret) >= 32:
-                                self._on_rotate_secret(new_secret)
-                                self.device_secret = new_secret
-                        elif msg_type == "start_stream":
-                            self.streaming_active = True
-                            self.stream_fps = max(1.0, min(15.0, float(msg.get("fps") or 5.0)))
-                            self.stream_width = max(320, min(1280, int(msg.get("width") or 640)))
-                        elif msg_type == "stop_stream":
-                            self.streaming_active = False
-                        elif msg_type in {"manual_record", "take_snapshot"} and callable(self._on_surveillance_action):
-                            threading.Thread(
-                                target=self._on_surveillance_action,
-                                args=(msg_type, msg),
-                                daemon=True,
-                            ).start()
+                        self.handle_control_message(msg)
             except Exception:
                 pass
             finally:
                 with self._ws_lock:
                     self._active_ws = None
+                    self._stream_targets.clear()
                 self.connected = False
-                self.streaming_active = False
             self._stop_event.wait(backoff)
             backoff = min(backoff * 2.0, 30.0)
 
@@ -790,6 +858,8 @@ class SurveillanceSyncEngine:
         log_push_interval_sec: int = 60,
         enabled: bool = True,
         device_secret: str = "",
+        on_cameras_updated: Optional[Any] = None,
+        camera_health_fn: Optional[Any] = None,
     ) -> None:
         self.repository = repository
         self.cloud_url = cloud_url
@@ -801,6 +871,8 @@ class SurveillanceSyncEngine:
         self.downstream_poll_interval_sec = downstream_poll_interval_sec
         self.log_push_interval_sec = log_push_interval_sec
         self.enabled = enabled
+        self.on_cameras_updated = on_cameras_updated
+        self.camera_health_fn = camera_health_fn
 
         self.downstream: Optional[DownstreamSyncWorker] = None
         self.upstream: Optional[UpstreamSyncClient] = None
@@ -810,7 +882,14 @@ class SurveillanceSyncEngine:
         self._running = False
 
     @classmethod
-    def from_config(cls, config: Any, repository: SurveillanceUserRepository) -> SurveillanceSyncEngine:
+    def from_config(
+        cls,
+        config: Any,
+        repository: SurveillanceUserRepository,
+        *,
+        on_cameras_updated: Optional[Any] = None,
+        camera_health_fn: Optional[Any] = None,
+    ) -> SurveillanceSyncEngine:
         return cls(
             repository=repository,
             cloud_url=config.sync_cloud_url,
@@ -822,6 +901,8 @@ class SurveillanceSyncEngine:
             downstream_poll_interval_sec=config.sync_downstream_poll_seconds,
             log_push_interval_sec=config.sync_log_push_interval_seconds,
             enabled=config.sync_enabled,
+            on_cameras_updated=on_cameras_updated,
+            camera_health_fn=camera_health_fn,
         )
 
     def start(self, start_server: bool = True) -> None:
@@ -839,6 +920,7 @@ class SurveillanceSyncEngine:
             device_id=self.device_id,
             device_secret=self.device_secret,
             poll_interval_sec=self.downstream_poll_interval_sec,
+            on_cameras_updated=self.on_cameras_updated,
         )
         self.upstream = UpstreamSyncClient(
             self.repository,
@@ -849,6 +931,7 @@ class SurveillanceSyncEngine:
             device_secret=self.device_secret,
             local_port=self.local_port,
             log_push_interval_sec=self.log_push_interval_sec,
+            camera_health_fn=self.camera_health_fn,
         )
 
         def _apply_rotated_secret(new_secret: str) -> None:
@@ -872,6 +955,7 @@ class SurveillanceSyncEngine:
             device_secret=self.device_secret,
             on_trigger_sync=self.downstream.perform_sync,
             on_rotate_secret=_apply_rotated_secret,
+            on_cameras_updated=self.on_cameras_updated,
         )
         self.upstream.ws_status_fn = lambda: bool(self.ws_client and self.ws_client.connected)
 

@@ -1,7 +1,10 @@
 import {
+  Cpu,
+  Link2,
   Plus,
   QrCode,
   RefreshCw,
+  Server,
   Trash2,
 } from 'lucide-react';
 import { StatusBadge } from '../ui/StatusBadge';
@@ -12,6 +15,7 @@ export function CamerasFleetSection({
   handlePurgeClips,
   loadingStorage,
   navigate,
+  openProvisionModal,
   purgeResult,
   purging,
   refetchCameras,
@@ -22,6 +26,7 @@ export function CamerasFleetSection({
   setHistoryCameraId,
   storageStats,
   surveillanceCameras,
+  surveillanceHubs = [],
 }) {
   return (
         <div className="space-y-5">
@@ -96,6 +101,82 @@ export function CamerasFleetSection({
             </div>
           </div>
 
+          {/* Processing Hubs (1:N Central Processors) */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Server className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  Surveillance Processing Hubs ({surveillanceHubs.length})
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Central edge processors (1 processor → multiple IP/RTSP cameras). Pair each hub once, then attach sealed CCTV cameras to it.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => (openProvisionModal ? openProvisionModal('HUB') : setCreateCamOpen(true))}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-500/25"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Processing Hub
+              </button>
+            </div>
+            {surveillanceHubs.length === 0 ? (
+              <div className="px-5 py-6 text-center text-xs text-slate-500">
+                No central processing hubs configured yet. You can run standalone 1:1 cameras or add a Processing Hub to manage multiple RTSP/IP cameras on one processor.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {surveillanceHubs.map((hub) => (
+                  <div key={hub.device_id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-xs text-slate-900 dark:text-slate-100">{hub.device_name}</span>
+                        <StatusBadge variant={hub.is_online ? 'success' : 'warning'} dot>
+                          {hub.is_online ? 'Online' : 'Offline'}
+                        </StatusBadge>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                          {hub.managed_camera_count} Camera{hub.managed_camera_count === 1 ? '' : 's'}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[10px] text-slate-500 mt-0.5">
+                        {hub.device_id}
+                        {hub.building_name || hub.room_label
+                          ? ` · ${hub.building_name || 'Campus'}${hub.room_label ? ` / ${hub.room_label}` : ''}`
+                          : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => (openProvisionModal ? openProvisionModal('HUB_CAMERA', hub.device_id) : setCreateCamOpen(true))}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100"
+                      >
+                        <Plus className="w-3 h-3" /> Attach Camera
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleIssueCamPairingCode(hub)}
+                        title="Pair Hub / Show QR Code"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25"
+                      >
+                        <QrCode className="w-3 h-3" /> Pair Hub
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteCamTarget(hub)}
+                        title="Remove hub"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Surveillance Cameras Fleet & Storage Table */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
             <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
@@ -140,6 +221,7 @@ export function CamerasFleetSection({
                 <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-500">
                   <tr>
                     <th className="py-3 px-4">Camera</th>
+                    <th className="py-3 px-4">Processor</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4">Location</th>
                     <th className="py-3 px-4">Clips</th>
@@ -150,13 +232,13 @@ export function CamerasFleetSection({
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {loadingStorage && surveillanceCameras.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                      <td colSpan={7} className="py-8 text-center text-slate-400">
                         Loading surveillance cameras...
                       </td>
                     </tr>
                   ) : surveillanceCameras.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-10 text-center space-y-2">
+                      <td colSpan={7} className="py-10 text-center space-y-2">
                         <div className="text-slate-500 font-semibold">No surveillance cameras added yet.</div>
                         <button
                           type="button"
@@ -173,6 +255,22 @@ export function CamerasFleetSection({
                         <td className="py-3 px-4">
                           <div className="font-bold text-slate-900 dark:text-slate-100">{cam.device_name}</div>
                           <div className="font-mono text-[10px] text-slate-500">{cam.device_id}</div>
+                          {cam.stream_source_masked && (
+                            <div className="font-mono text-[10px] text-slate-400 truncate max-w-[220px]" title={cam.stream_source_masked}>
+                              {cam.stream_source_masked}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4">
+                          {cam.parent_device_id ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                              <Link2 className="w-3 h-3" /> {cam.parent_device_name || cam.parent_device_id}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                              <Cpu className="w-3 h-3" /> Standalone
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 px-4">
                           <StatusBadge variant={cam.is_online ? 'success' : 'warning'} dot>
@@ -187,14 +285,16 @@ export function CamerasFleetSection({
                         <td className="py-3 px-4 font-mono">{formatBytes(cam.storage_bytes)}</td>
                         <td className="py-3 px-4 text-right">
                           <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleIssueCamPairingCode(cam)}
-                              title="Pair / Show QR Code"
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25"
-                            >
-                              <QrCode className="w-3 h-3" /> Pair
-                            </button>
+                            {!cam.parent_device_id && (
+                              <button
+                                type="button"
+                                onClick={() => handleIssueCamPairingCode(cam)}
+                                title="Pair / Show QR Code"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25"
+                              >
+                                <QrCode className="w-3 h-3" /> Pair
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {

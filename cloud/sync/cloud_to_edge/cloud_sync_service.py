@@ -98,6 +98,13 @@ class UserRoleSyncResponse(BaseModel):
     role_id: int
     last_synced_at: str
 
+class ManagedCameraSyncItem(BaseModel):
+    device_id: str
+    device_name: str
+    node_id: int
+    stream_source: Optional[str] = None
+    is_active: bool = True
+
 class DeltaSyncResponse(BaseModel):
     users: List[UserSyncResponse]
     roles: List[RoleSyncResponse]
@@ -113,6 +120,7 @@ class DeltaSyncResponse(BaseModel):
     policy_synced_at: Optional[str] = None
     policy_unchanged: bool = False
     access_config: Optional[Dict[str, Any]] = None
+    managed_cameras: Optional[List[ManagedCameraSyncItem]] = None
 
 class DeactivateRequest(BaseModel):
     user_id: int
@@ -206,8 +214,45 @@ class EdgeWebSocketRegistry:
 _WS_REGISTRY = EdgeWebSocketRegistry()
 
 
+def _resolve_ws_transport(device_id: str) -> tuple[str, Optional[str]]:
+    """Resolve the WebSocket owner device_id for a target camera/device.
+
+    Returns ``(transport_device_id, camera_device_id_if_proxied)``.
+    If ``device_id`` is directly connected, returns ``(device_id, None)``.
+    Otherwise checks if it is a hub-managed child camera and returns ``(parent_device_id, device_id)``.
+    """
+    if _WS_REGISTRY.is_connected(device_id):
+        return device_id, None
+    db = SessionLocal()
+    try:
+        row = db.query(Device.parent_device_id).filter(Device.device_id == device_id).first()
+        if row and row[0]:
+            return str(row[0]), device_id
+    except Exception:
+        pass
+    finally:
+        db.close()
+    return device_id, None
+
+
 def is_device_ws_connected(device_id: str) -> bool:
-    return _WS_REGISTRY.is_connected(device_id)
+    transport_id, _ = _resolve_ws_transport(device_id)
+    return _WS_REGISTRY.is_connected(transport_id)
+
+
+def is_edge_ws_connected(device_id: str) -> bool:
+    return is_device_ws_connected(device_id)
+
+
+def push_hub_cameras_update(hub_device_id: str, cameras: List[Dict[str, Any]]) -> bool:
+    """Push an updated list of managed cameras to a connected Surveillance Hub for hot-reload."""
+    return _WS_REGISTRY.send_json_sync(
+        hub_device_id,
+        {
+            "type": "cameras_config_update",
+            "cameras": cameras,
+        },
+    )
 
 
 def push_rotate_secret_to_edge(device_id: str, new_secret: str) -> bool:
@@ -282,10 +327,13 @@ def push_stream_control_to_edge(
     params: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Push a live stream control or recording command (start_stream, stop_stream, manual_record, take_snapshot)."""
+    transport_id, proxied_camera_id = _resolve_ws_transport(device_id)
     payload: Dict[str, Any] = {"type": str(action).strip()}
     if params:
         payload.update(params)
-    return _WS_REGISTRY.send_json_sync(device_id, payload)
+    if proxied_camera_id is not None:
+        payload["camera_device_id"] = proxied_camera_id
+    return _WS_REGISTRY.send_json_sync(transport_id, payload)
 
 
 def _authenticate_device_websocket(websocket: WebSocket, db: Session) -> Optional[Device]:
@@ -788,13 +836,45 @@ def push_sync_to_all_edges(db: Optional[Session] = None) -> None:
 @router.websocket("/ws")
 async def edge_control_websocket(websocket: WebSocket):
     """Outbound device-initiated WebSocket for NAT-friendly instant revocations and sync triggers."""
-    def _auth_ws_device() -> str | None:
+    def _auth_ws_device() -> tuple[str | None, str, List[str]]:
         db = SessionLocal()
         try:
             device = _authenticate_device_websocket(websocket, db)
-            return str(device.device_id) if device is not None else None
+            if device is None:
+                return None, "", []
+            dev_type = str(getattr(device, "device_type", "") or "").upper()
+            child_ids: List[str] = []
+            if dev_type == "SURVEILLANCE_HUB":
+                rows = (
+                    db.query(Device.device_id)
+                    .filter(
+                        Device.parent_device_id == device.device_id,
+                        Device.device_type == "SURVEILLANCE_CAM",
+                        Device.is_active.is_(True),
+                    )
+                    .all()
+                )
+                child_ids = [str(r[0]) for r in rows]
+            return str(device.device_id), dev_type, child_ids
         finally:
             db.close()
+
+    def _is_owned_child_camera(hub_id: str, cam_id: str) -> bool:
+        db_chk = SessionLocal()
+        try:
+            row = (
+                db_chk.query(Device.device_id)
+                .filter(
+                    Device.device_id == cam_id,
+                    Device.parent_device_id == hub_id,
+                    Device.device_type == "SURVEILLANCE_CAM",
+                    Device.is_active.is_(True),
+                )
+                .first()
+            )
+            return row is not None
+        finally:
+            db_chk.close()
 
     def _record_ws_heartbeat(dev_id: str) -> None:
         now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
@@ -807,7 +887,7 @@ async def edge_control_websocket(websocket: WebSocket):
         finally:
             db_hb.close()
 
-    device_id = await asyncio.to_thread(_auth_ws_device)
+    device_id, device_type, initial_child_ids = await asyncio.to_thread(_auth_ws_device)
 
     if not device_id:
         await websocket.close(code=4401, reason="Unauthorized device")
@@ -816,10 +896,13 @@ async def edge_control_websocket(websocket: WebSocket):
     await websocket.accept()
     loop = asyncio.get_running_loop()
     _WS_REGISTRY.register(device_id, websocket, loop)
-    logger.info("Edge WebSocket registered for device %s", device_id)
+    owned_children: Set[str] = set(initial_child_ids)
+    logger.info("Edge WebSocket registered for device %s (%s)", device_id, device_type or "EDGE")
     try:
         from app.services.surveillance_hub import surveillance_live_hub
         surveillance_live_hub.on_edge_connected(device_id)
+        for child_id in owned_children:
+            surveillance_live_hub.on_edge_connected(child_id)
     except Exception:
         logger.debug("Surveillance live hub connect hook skipped for %s", device_id, exc_info=True)
     try:
@@ -836,11 +919,20 @@ async def edge_control_websocket(websocket: WebSocket):
                     "server_utc_time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 })
             elif msg.get("type") == "live_frame":
+                target_cam_id = str(msg.get("camera_device_id") or "").strip() or device_id
+                if target_cam_id != device_id:
+                    if device_type != "SURVEILLANCE_HUB":
+                        continue
+                    if target_cam_id not in owned_children:
+                        if await asyncio.to_thread(_is_owned_child_camera, device_id, target_cam_id):
+                            owned_children.add(target_cam_id)
+                        else:
+                            continue
                 try:
                     from app.services.surveillance_hub import surveillance_live_hub
-                    surveillance_live_hub.publish_frame(device_id, msg)
+                    surveillance_live_hub.publish_frame(target_cam_id, msg)
                 except Exception:
-                    logger.debug("Live frame publish skipped for %s", device_id, exc_info=True)
+                    logger.debug("Live frame publish skipped for %s", target_cam_id, exc_info=True)
     except WebSocketDisconnect:
         logger.info("Edge WebSocket disconnected for device %s", device_id)
     except Exception as exc:
@@ -898,6 +990,34 @@ def get_deltas(
             payload["access_config"]["qr_pass_signing_key"] = get_qr_pass_signing_key()
     except Exception:
         pass
+    if str(getattr(device, "device_type", "") or "").upper() == "SURVEILLANCE_HUB":
+        children = (
+            db.query(Device)
+            .filter(
+                Device.parent_device_id == device.device_id,
+                Device.device_type == "SURVEILLANCE_CAM",
+            )
+            .order_by(Device.device_name.asc())
+            .all()
+        )
+        managed_out = []
+        for child in children:
+            decrypted_src: Optional[str] = None
+            if child.stream_source_ciphertext:
+                try:
+                    decrypted_src = decrypt_device_secret(child.stream_source_ciphertext)
+                except Exception:
+                    decrypted_src = None
+            managed_out.append(
+                {
+                    "device_id": child.device_id,
+                    "device_name": child.device_name,
+                    "node_id": child.node_id,
+                    "stream_source": decrypted_src,
+                    "is_active": bool(child.is_active),
+                }
+            )
+        payload["managed_cameras"] = managed_out
     return payload
 
 @router.post("/deactivate")

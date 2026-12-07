@@ -81,6 +81,7 @@ def _generate_device_id(db: Session, device_type: schemas.DeviceTypeEnum) -> str
         "CLASSROOM": "CLASS",
         "OFFICE": "OFFICE",
         "SURVEILLANCE_CAM": "SURV",
+        "SURVEILLANCE_HUB": "HUB",
         "OTHER": "EDGE",
     }
     type_name = getattr(device_type, "value", str(device_type))
@@ -94,7 +95,15 @@ def _generate_device_id(db: Session, device_type: schemas.DeviceTypeEnum) -> str
 
 @router.get("/devices", response_model=List[schemas.DeviceResponse])
 def list_devices(db: Session = Depends(get_db), current_admin=Depends(verify_system_admin)):
-    devices = db.query(Device).options(joinedload(Device.device_rbac)).all()
+    devices = (
+        db.query(Device)
+        .options(
+            joinedload(Device.device_rbac),
+            joinedload(Device.parent_device),
+            selectinload(Device.managed_cameras),
+        )
+        .all()
+    )
     return [_serialize_device_response(d) for d in devices]
 
 
@@ -193,6 +202,22 @@ def create_device(
     node = db.query(Node).filter_by(node_id=device_in.node_id).first()
     if not node:
         raise HTTPException(status_code=400, detail="Node ID does not exist")
+
+    type_value = getattr(device_in.device_type, "value", str(device_in.device_type)).upper()
+    parent_id = (device_in.parent_device_id or "").strip() or None
+    if parent_id:
+        if type_value != "SURVEILLANCE_CAM":
+            raise HTTPException(
+                status_code=400,
+                detail="Only SURVEILLANCE_CAM devices can be attached to a SURVEILLANCE_HUB",
+            )
+        parent_dev = db.query(Device).filter_by(device_id=parent_id).first()
+        if not parent_dev or str(getattr(parent_dev, "device_type", "") or "").upper() != "SURVEILLANCE_HUB":
+            raise HTTPException(status_code=400, detail="Parent device must be an existing SURVEILLANCE_HUB")
+
+    raw_stream_src = (device_in.stream_source or "").strip()
+    stream_source_ciphertext = encrypt_device_secret(raw_stream_src) if raw_stream_src else None
+
     provisioned_secret = generate_device_secret()
     pairing_code = _generate_pairing_code()
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -202,14 +227,16 @@ def create_device(
         device_name=device_in.device_name,
         node_id=device_in.node_id,
         device_type=device_in.device_type,
+        parent_device_id=parent_id,
+        stream_source_ciphertext=stream_source_ciphertext,
         ip_address=device_in.ip_address,
         is_active=device_in.is_active,
         installed_at=now,
         device_secret_ciphertext=encrypt_device_secret(provisioned_secret),
         credential_rotated_at=now,
-        pairing_code_hash=_hash_pairing_code(pairing_code),
-        pairing_expires_at=pairing_expires_at,
-        pairing_claimed_at=None,
+        pairing_code_hash=None if parent_id else _hash_pairing_code(pairing_code),
+        pairing_expires_at=None if parent_id else pairing_expires_at,
+        pairing_claimed_at=now if parent_id else None,
     )
     db.add(device)
     db.flush()
@@ -222,9 +249,12 @@ def create_device(
 
     db.commit()
     db.refresh(device)
+    if parent_id:
+        _notify_hub_cameras_changed(db, parent_id)
     resp = _serialize_device_response(device)
-    resp.provisioned_secret = provisioned_secret
-    _attach_pairing_bundle(resp, pairing_code, pairing_expires_at, request)
+    if not parent_id:
+        resp.provisioned_secret = provisioned_secret
+        _attach_pairing_bundle(resp, pairing_code, pairing_expires_at, request)
     if push_sync_to_all_edges and background_tasks:
         background_tasks.add_task(push_sync_to_all_edges)
     return resp
@@ -507,7 +537,7 @@ def set_campus_emergency_door_mode(
         )
     devices = [
         d for d in query.all()
-        if str(getattr(d, "device_type", "") or "").upper() != "SURVEILLANCE_CAM"
+        if str(getattr(d, "device_type", "") or "").upper() not in {"SURVEILLANCE_CAM", "SURVEILLANCE_HUB"}
     ]
 
     actor = getattr(current_admin, "username", None) or getattr(current_admin, "email", None) or "admin"
@@ -609,9 +639,32 @@ def update_device(device_id: str, device_in: schemas.DeviceUpdate, background_ta
         node = db.query(Node).filter_by(node_id=device_in.node_id).first()
         if not node:
             raise HTTPException(status_code=400, detail="Node ID does not exist")
-            
-    for field, val in device_in.model_dump(exclude_unset=True, exclude={"allowed_role_ids"}).items():
+
+    old_parent_id = device.parent_device_id
+    updates = device_in.model_dump(exclude_unset=True, exclude={"allowed_role_ids", "stream_source"})
+
+    next_type = getattr(updates.get("device_type", device.device_type), "value", str(updates.get("device_type", device.device_type))).upper()
+    if "parent_device_id" in updates:
+        new_parent = (updates["parent_device_id"] or "").strip() or None
+        if new_parent:
+            if next_type != "SURVEILLANCE_CAM":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Only SURVEILLANCE_CAM devices can be attached to a SURVEILLANCE_HUB",
+                )
+            if new_parent == device_id:
+                raise HTTPException(status_code=400, detail="Device cannot be its own parent hub")
+            parent_dev = db.query(Device).filter_by(device_id=new_parent).first()
+            if not parent_dev or str(getattr(parent_dev, "device_type", "") or "").upper() != "SURVEILLANCE_HUB":
+                raise HTTPException(status_code=400, detail="Parent device must be an existing SURVEILLANCE_HUB")
+        updates["parent_device_id"] = new_parent
+
+    for field, val in updates.items():
         setattr(device, field, val)
+
+    if "stream_source" in device_in.model_fields_set:
+        raw_src = (device_in.stream_source or "").strip()
+        device.stream_source_ciphertext = encrypt_device_secret(raw_src) if raw_src else None
 
     if device_in.allowed_role_ids is not None:
         db.query(DeviceRBAC).filter_by(device_id=device_id).delete()
@@ -622,8 +675,10 @@ def update_device(device_id: str, device_in: schemas.DeviceUpdate, background_ta
         
     db.commit()
     db.refresh(device)
-    resp = schemas.DeviceResponse.model_validate(device)
-    resp.allowed_role_ids = [r.role_id for r in device.device_rbac]
+    for affected_hub in {old_parent_id, device.parent_device_id}:
+        if affected_hub:
+            _notify_hub_cameras_changed(db, affected_hub)
+    resp = _serialize_device_response(device)
     if push_sync_to_all_edges and background_tasks:
         background_tasks.add_task(push_sync_to_all_edges)
     return resp
@@ -681,11 +736,14 @@ def delete_device(device_id: str, db: Session = Depends(get_db), current_admin=D
     # Authentication and surveillance logs are audit records and deliberately
     # retain their device reference. Preserve those records by deactivating a
     # device instead of deleting it when history exists.
+    parent_hub_id = device.parent_device_id
     auth_log_count = db.query(AuthenticationLog).filter_by(device_id=device_id).count()
     surveillance_log_count = db.query(SurveillanceLog).filter_by(device_id=device_id).count()
     if auth_log_count or surveillance_log_count:
         device.is_active = False
         db.commit()
+        if parent_hub_id:
+            _notify_hub_cameras_changed(db, parent_hub_id)
         return {
             "detail": "Device deactivated because audit logs reference it; audit history was preserved.",
             "device_id": device_id,
@@ -702,6 +760,8 @@ def delete_device(device_id: str, db: Session = Depends(get_db), current_admin=D
             status_code=409,
             detail="Device cannot be deleted because another record references it. Deactivate it instead.",
         ) from exc
+    if parent_hub_id:
+        _notify_hub_cameras_changed(db, parent_hub_id)
     return {"detail": "Device deleted successfully"}
 
 

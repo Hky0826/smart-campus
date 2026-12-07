@@ -110,6 +110,57 @@ def bind_device_id(requested_device_id: str | None, device: Device) -> str:
     return device.device_id
 
 
+def resolve_authorized_target_device(
+    requested_device_id: str | None,
+    auth_device: Device,
+    db: Session,
+) -> Device:
+    """Resolve the target Device an authenticated edge node or Surveillance Hub may act for.
+
+    - Standalone devices may only act for their own ``device_id``.
+    - A ``SURVEILLANCE_HUB`` may act for itself or any active child ``SURVEILLANCE_CAM``
+      whose ``parent_device_id`` equals ``auth_device.device_id``.
+    """
+    req_id = (requested_device_id or "").strip()
+    if not req_id or req_id == auth_device.device_id:
+        return auth_device
+
+    auth_type = str(getattr(auth_device, "device_type", "") or "").upper()
+    if auth_type == "SURVEILLANCE_HUB":
+        child = (
+            db.query(Device)
+            .filter(
+                Device.device_id == req_id,
+                Device.parent_device_id == auth_device.device_id,
+                Device.device_type == "SURVEILLANCE_CAM",
+                Device.is_active.is_(True),
+            )
+            .first()
+        )
+        if child is not None:
+            return child
+
+    raise HTTPException(
+        status_code=403,
+        detail="Request device_id does not match authenticated device or its managed cameras",
+    )
+
+
+def mask_stream_source(raw: str | None) -> str | None:
+    """Redact credentials (user:pass@) from RTSP/HTTP camera URLs before exposing to dashboard APIs."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if "://" in text and "@" in text:
+        scheme_rest = text.split("://", 1)
+        scheme = scheme_rest[0]
+        rest = scheme_rest[1]
+        if "@" in rest:
+            _, host_and_path = rest.rsplit("@", 1)
+            return f"{scheme}://***@{host_and_path}"
+    return text
+
+
 def sign_assertion(secret: str, assertion: dict) -> str:
     encoded = json.dumps(assertion, sort_keys=True, separators=(",", ":")).encode()
     return base64.urlsafe_b64encode(hmac.new(secret.encode(), encoded, hashlib.sha256).digest()).decode().rstrip("=")

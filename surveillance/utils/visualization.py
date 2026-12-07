@@ -110,6 +110,102 @@ def show_pipeline_result(
     return key not in (27, ord("q"))
 
 
+def render_mosaic_grid(
+    tiles: List[Dict[str, Any]],
+    tile_width: int = 480,
+    tile_height: int = 360,
+    mirror: bool = False,
+) -> np.ndarray:
+    """Render multiple camera frames + overlays into an NxM mosaic canvas for Hub --display mode.
+
+    Each tile dict supports: ``name``, ``frame`` (np.ndarray | None), ``results`` (list),
+    ``online`` (bool), ``hud_text`` (str | None), ``error`` (str | None).
+    """
+    import math
+
+    count = max(1, len(tiles))
+    cols = max(1, math.ceil(math.sqrt(count)))
+    rows = max(1, math.ceil(count / cols))
+    canvas = np.zeros((rows * tile_height, cols * tile_width, 3), dtype=np.uint8)
+    canvas[:] = (18, 22, 32)
+
+    if not tiles:
+        if cv2 is not None:
+            cv2.putText(
+                canvas,
+                "Surveillance Hub: Waiting for cameras...",
+                (24, tile_height // 2),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (180, 195, 215),
+                2,
+                cv2.LINE_AA,
+            )
+        return canvas
+
+    for idx, tile in enumerate(tiles):
+        r = idx // cols
+        c = idx % cols
+        y0, x0 = r * tile_height, c * tile_width
+        frame = tile.get("frame")
+        name = str(tile.get("name") or f"Camera {idx + 1}")
+        hud = tile.get("hud_text") or name
+
+        if frame is not None and getattr(frame, "size", 0) > 0:
+            annotated = draw_pipeline_result(
+                frame,
+                tile.get("results") or [],
+                mirror=mirror,
+                hud_text=hud,
+            )
+            if cv2 is not None:
+                resized = cv2.resize(annotated, (tile_width, tile_height))
+            else:
+                resized = np.zeros((tile_height, tile_width, 3), dtype=np.uint8)
+        else:
+            resized = np.full((tile_height, tile_width, 3), (24, 30, 44), dtype=np.uint8)
+            if cv2 is not None:
+                status_text = "RECONNECTING..." if not tile.get("online") else "WAITING FOR FRAME..."
+                cv2.putText(
+                    resized,
+                    name[:32],
+                    (16, 36),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    (226, 232, 240),
+                    2,
+                    cv2.LINE_AA,
+                )
+                cv2.putText(
+                    resized,
+                    status_text,
+                    (16, tile_height // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (100, 180, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+                err = tile.get("error")
+                if err:
+                    cv2.putText(
+                        resized,
+                        str(err)[:48],
+                        (16, tile_height // 2 + 28),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        (120, 130, 245),
+                        1,
+                        cv2.LINE_AA,
+                    )
+
+        if cv2 is not None:
+            cv2.rectangle(resized, (0, 0), (tile_width - 1, tile_height - 1), (55, 65, 81), 1)
+        canvas[y0 : y0 + tile_height, x0 : x0 + tile_width] = resized
+
+    return canvas
+
+
 def close_display() -> None:
     if cv2 is not None:
         try:

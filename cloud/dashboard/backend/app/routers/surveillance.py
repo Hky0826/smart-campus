@@ -58,6 +58,8 @@ def _camera_category(device_type: Optional[str]) -> str:
     dtype = str(device_type or "").strip().upper()
     if dtype == "SURVEILLANCE_CAM":
         return "SURVEILLANCE"
+    if dtype == "SURVEILLANCE_HUB":
+        return "HUB"
     return "ACCESS_CONTROL"
 
 
@@ -74,8 +76,8 @@ def _parse_iso_dt(value: Optional[str]) -> Optional[dt.datetime]:
 
 def _is_ws_connected(device_id: str) -> bool:
     try:
-        from sync.cloud_to_edge.cloud_sync_service import is_edge_ws_connected
-        return bool(is_edge_ws_connected(device_id))
+        from sync.cloud_to_edge.cloud_sync_service import is_device_ws_connected
+        return bool(is_device_ws_connected(device_id))
     except Exception:
         return False
 
@@ -175,13 +177,17 @@ def list_surveillance_cameras(
     db: Session = Depends(get_db),
     current_admin=Depends(verify_system_admin),
 ):
-    """List all camera-capable devices separated by SURVEILLANCE vs ACCESS_CONTROL category."""
+    """List all camera-capable devices separated by SURVEILLANCE vs ACCESS_CONTROL category, plus SURVEILLANCE_HUB processors."""
+    from app.core.device_auth import decrypt_device_secret, mask_stream_source
+
     devices = (
         db.query(Device)
         .options(
             joinedload(Device.node)
             .joinedload(Node.floorplan)
-            .joinedload(Floorplan.building)
+            .joinedload(Floorplan.building),
+            joinedload(Device.parent_device),
+            selectinload(Device.managed_cameras),
         )
         .order_by(Device.device_type.desc(), Device.device_name.asc())
         .all()
@@ -202,18 +208,55 @@ def list_surveillance_cameras(
     now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     cat_filter = (category or "ALL").strip().upper()
     cameras = []
+    surveillance_hubs = []
     for d in devices:
         cat = _camera_category(d.device_type)
-        if cat_filter in {"SURVEILLANCE", "ACCESS_CONTROL"} and cat != cat_filter:
-            continue
-
         ws_conn = _is_ws_connected(d.device_id)
         is_online = ws_conn or bool(d.last_heartbeat and (now - d.last_heartbeat).total_seconds() < 180)
         node = d.node
         fp = node.floorplan if node else None
         bldg = fp.building if fp else None
+
+        if cat == "HUB":
+            telemetry = None
+            if d.telemetry_json:
+                try:
+                    telemetry = json.loads(d.telemetry_json)
+                except Exception:
+                    telemetry = None
+            managed = [c for c in (d.managed_cameras or []) if c.is_active]
+            surveillance_hubs.append(
+                {
+                    "device_id": d.device_id,
+                    "device_name": d.device_name,
+                    "device_type": d.device_type,
+                    "node_id": d.node_id,
+                    "room_label": node.room_label if node else None,
+                    "floor_level": fp.floor_level if fp else None,
+                    "building_name": bldg.building_name if bldg else None,
+                    "ip_address": d.ip_address,
+                    "is_online": is_online,
+                    "ws_connected": ws_conn,
+                    "last_heartbeat": (d.last_heartbeat.isoformat() + "Z") if d.last_heartbeat else None,
+                    "managed_camera_count": len(managed),
+                    "managed_camera_ids": [c.device_id for c in managed],
+                    "telemetry": telemetry,
+                }
+            )
+            continue
+
+        if cat_filter in {"SURVEILLANCE", "ACCESS_CONTROL"} and cat != cat_filter:
+            continue
+
         stats = clip_stats.get(d.device_id, {"clip_count": 0, "storage_bytes": 0, "last_clip_at": None})
         live_state = surveillance_live_hub.get_camera_live_state(d.device_id)
+        parent = d.parent_device
+        masked_src = None
+        if d.stream_source_ciphertext:
+            try:
+                masked_src = mask_stream_source(decrypt_device_secret(d.stream_source_ciphertext))
+            except Exception:
+                masked_src = "***"
 
         cameras.append(
             {
@@ -221,6 +264,11 @@ def list_surveillance_cameras(
                 "device_name": d.device_name,
                 "device_type": d.device_type,
                 "camera_category": cat,
+                "processing_mode": "HUB" if d.parent_device_id else "STANDALONE",
+                "parent_device_id": d.parent_device_id,
+                "parent_device_name": parent.device_name if parent else None,
+                "has_stream_source": bool(d.stream_source_ciphertext),
+                "stream_source_masked": masked_src,
                 "node_id": d.node_id,
                 "room_label": node.room_label if node else None,
                 "floor_level": fp.floor_level if fp else None,
@@ -242,11 +290,14 @@ def list_surveillance_cameras(
         "cameras": cameras,
         "surveillance_cameras": surveillance_cams,
         "access_control_cameras": access_control_cams,
+        "surveillance_hubs": surveillance_hubs,
         "summary": {
             "total": len(cameras),
             "online": sum(1 for c in cameras if c["is_online"]),
             "surveillance_count": len(surveillance_cams),
             "access_control_count": len(access_control_cams),
+            "hub_count": len(surveillance_hubs),
+            "hubs_online": sum(1 for h in surveillance_hubs if h["is_online"]),
             "total_on_screen": sum(c["live"]["person_count"] for c in cameras),
         },
     }
@@ -373,7 +424,7 @@ def search_user_footage(
     if cat == "SURVEILLANCE":
         query = query.join(Device, SurveillanceClip.device_id == Device.device_id).filter(Device.device_type == "SURVEILLANCE_CAM")
     elif cat == "ACCESS_CONTROL":
-        query = query.join(Device, SurveillanceClip.device_id == Device.device_id).filter(Device.device_type != "SURVEILLANCE_CAM")
+        query = query.join(Device, SurveillanceClip.device_id == Device.device_id).filter(Device.device_type.notin_(["SURVEILLANCE_CAM", "SURVEILLANCE_HUB"]))
 
     dt_start = _parse_iso_dt(start_time)
     dt_end = _parse_iso_dt(end_time)
@@ -408,14 +459,14 @@ def search_user_footage(
         dev_query = (
             db.query(Device)
             .options(joinedload(Device.node).joinedload(Node.floorplan).joinedload(Floorplan.building))
-            .filter(Device.is_active == True)
+            .filter(Device.is_active == True, Device.device_type != "SURVEILLANCE_HUB")
         )
         if device_id:
             dev_query = dev_query.filter(Device.device_id == device_id)
         if cat == "SURVEILLANCE":
             dev_query = dev_query.filter(Device.device_type == "SURVEILLANCE_CAM")
         elif cat == "ACCESS_CONTROL":
-            dev_query = dev_query.filter(Device.device_type != "SURVEILLANCE_CAM")
+            dev_query = dev_query.filter(Device.device_type.notin_(["SURVEILLANCE_CAM", "SURVEILLANCE_HUB"]))
 
         online_cutoff = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(seconds=90)
         for d in dev_query.order_by(Device.device_name.asc()).all():

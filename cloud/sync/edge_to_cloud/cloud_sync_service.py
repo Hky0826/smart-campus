@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.models.models import AuthenticationLog, Device, User, SurveillanceLog
 from app.core.private_storage import private_path, ALLOWED_IMAGE_EXTENSIONS
-from app.core.device_auth import require_signed_device_request, bind_device_id
+from app.core.device_auth import require_signed_device_request, bind_device_id, resolve_authorized_target_device
 from sync.callback_security import validate_callback_host
 
 # Setup logging
@@ -74,6 +74,14 @@ class EdgeSurveillanceLogPayload(BaseModel):
 class SurveillanceIngestionRequest(BaseModel):
     logs: List[EdgeSurveillanceLogPayload]
 
+class HubCameraHeartbeat(BaseModel):
+    device_id: str
+    online: bool = True
+    fps: Optional[float] = None
+    ai_fps: Optional[float] = None
+    error: Optional[str] = None
+    stream_active: Optional[bool] = None
+
 class HeartbeatPayload(BaseModel):
     device_id: str
     device_name: str
@@ -85,6 +93,7 @@ class HeartbeatPayload(BaseModel):
     last_sync_at: Optional[str] = None
     ws_connected: Optional[bool] = None
     device_utc_time: Optional[str] = None
+    cameras: Optional[List[HubCameraHeartbeat]] = None
 
 # =====================================================================
 # Abstract Design / Interface for Upstream Operations
@@ -394,7 +403,51 @@ class SQLAlchemyUpstreamHandler(AbstractUpstreamHandler):
                 except Exception:
                     pass
             telemetry["reported_at"] = now_utc.isoformat()
+            if hb.cameras is not None:
+                telemetry["managed_cameras_reported"] = len(hb.cameras)
+                telemetry["managed_cameras_online"] = sum(1 for c in hb.cameras if c.online)
             device.telemetry_json = json.dumps(telemetry)
+
+            # Propagate per-camera liveness and telemetry for owned child cameras of a SURVEILLANCE_HUB
+            if hb.cameras and str(getattr(device, "device_type", "") or "").upper() == "SURVEILLANCE_HUB":
+                now_naive = now_utc.replace(tzinfo=None)
+                child_map = {
+                    c.device_id: c
+                    for c in db.query(Device)
+                    .filter(
+                        Device.parent_device_id == device.device_id,
+                        Device.device_type == "SURVEILLANCE_CAM",
+                        Device.is_active.is_(True),
+                    )
+                    .all()
+                }
+                for cam_hb in hb.cameras:
+                    child = child_map.get(cam_hb.device_id)
+                    if not child:
+                        continue
+                    if cam_hb.online:
+                        child.last_heartbeat = now_naive
+                    cam_tel: Dict[str, Any] = {}
+                    if child.telemetry_json:
+                        try:
+                            cam_tel = json.loads(child.telemetry_json)
+                        except Exception:
+                            cam_tel = {}
+                    cam_tel["managed_by_hub"] = device.device_id
+                    cam_tel["camera_online"] = bool(cam_hb.online)
+                    if cam_hb.fps is not None:
+                        cam_tel["fps"] = round(float(cam_hb.fps), 2)
+                    if cam_hb.ai_fps is not None:
+                        cam_tel["ai_fps"] = round(float(cam_hb.ai_fps), 2)
+                    if cam_hb.stream_active is not None:
+                        cam_tel["stream_active"] = bool(cam_hb.stream_active)
+                    if cam_hb.error:
+                        cam_tel["last_error"] = str(cam_hb.error)[:300]
+                    else:
+                        cam_tel.pop("last_error", None)
+                    cam_tel["reported_at"] = now_utc.isoformat()
+                    child.telemetry_json = json.dumps(cam_tel)
+
             logger.debug(f"Heartbeat received from device: {hb.device_id}")
             
         try:
@@ -461,9 +514,13 @@ def ingest_surveillance_logs(req: SurveillanceIngestionRequest, device: Device =
     """
     if len(req.logs) > 500:
         raise HTTPException(status_code=413, detail="Too many log records")
+    target_devices: Dict[str, Device] = {device.device_id: device}
+    logs_by_target: Dict[str, List[EdgeSurveillanceLogPayload]] = {}
     for log in req.logs:
-        bind_device_id(log.device_id, device)
-        log.device_id = device.device_id
+        target = resolve_authorized_target_device(log.device_id, device, db)
+        log.device_id = target.device_id
+        target_devices[target.device_id] = target
+        logs_by_target.setdefault(target.device_id, []).append(log)
         if log.recognition_status.upper() not in {"RECOGNIZED", "UNKNOWN"} or log.face_count < 0 or log.face_count > 50:
             raise HTTPException(status_code=422, detail="Invalid surveillance log")
         if log.user_id is not None and not db.query(User.user_id).filter(User.user_id == log.user_id).first():
@@ -471,12 +528,14 @@ def ingest_surveillance_logs(req: SurveillanceIngestionRequest, device: Device =
     success_indices = handler.ingest_surveillance_logs(db, req.logs)
     try:
         from app.services.security_alerts import security_alert_manager
-        security_alert_manager.process_surveillance_logs(
-            db,
-            device_id=device.device_id,
-            device_name=device.device_name or device.device_id,
-            logs=req.logs,
-        )
+        for target_id, target_logs in logs_by_target.items():
+            tdev = target_devices[target_id]
+            security_alert_manager.process_surveillance_logs(
+                db,
+                device_id=tdev.device_id,
+                device_name=tdev.device_name or tdev.device_id,
+                logs=target_logs,
+            )
     except Exception:
         logger.debug("Surveillance watchlist alert hook skipped", exc_info=True)
     return {
@@ -574,7 +633,7 @@ def ingest_surveillance_clip(
     from app.core.private_storage import private_path
     from app.models.models import SurveillanceClip, SurveillanceClipAppearance, SurveillanceWatchlist
 
-    bind_device_id(payload.device_id, device)
+    target_device = resolve_authorized_target_device(payload.device_id, device, db)
     existing = db.query(SurveillanceClip).filter_by(sync_key=payload.sync_key).first()
     if existing:
         return {"status": "duplicate", "clip_id": existing.clip_id, "sync_key": existing.sync_key}
@@ -599,7 +658,7 @@ def ingest_surveillance_clip(
     if end_dt < start_dt:
         end_dt = start_dt
 
-    safe_dev = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in device.device_id)[:64]
+    safe_dev = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in target_device.device_id)[:64]
     day_str = start_dt.strftime("%Y-%m-%d")
     rel_video = f"{safe_dev}/{day_str}/{payload.sync_key}.mp4"
     video_abs = private_path("surveillance_clips", rel_video)
@@ -655,7 +714,7 @@ def ingest_surveillance_clip(
     retention_days = max(1, int(app_settings.SURVEILLANCE_RETENTION_DAYS))
     clip = SurveillanceClip(
         sync_key=payload.sync_key,
-        device_id=device.device_id,
+        device_id=target_device.device_id,
         start_time=start_dt,
         end_time=end_dt,
         duration_seconds=max(0.0, float(payload.duration_seconds)),
@@ -696,14 +755,14 @@ def ingest_surveillance_clip(
     if watchlist_hits:
         try:
             from app.services.security_alerts import security_alert_manager
-            device_name = device.device_name or device.device_id
+            device_name = target_device.device_name or target_device.device_id
             for uid, sev, reason in watchlist_hits:
                 security_alert_manager.emit(
                     event_type="WATCHLIST_SIGHTING",
                     severity=sev,
                     title=f"Watchlist Sighting on {device_name}",
                     message=f"Watchlisted user #{uid} spotted on {device_name} (Clip #{clip.clip_id}): {reason}",
-                    device_id=device.device_id,
+                    device_id=target_device.device_id,
                     device_name=device_name,
                     user_id=uid,
                     metadata={"clip_id": clip.clip_id, "reason": reason},
