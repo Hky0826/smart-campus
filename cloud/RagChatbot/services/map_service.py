@@ -53,6 +53,10 @@ _TO_FROM_PATTERN = re.compile(
 )
 
 _LEADING_FILLERS = re.compile(r"^(?:(?:is|are|located|at|the|a|an|please|di|ke|pada)\s+|(?:请问|请)\s*)", re.IGNORECASE)
+_TRAILING_NAV_SUFFIX = re.compile(
+    r"(?:在哪里(?:吗|呢|呀)?|在哪儿(?:吗|呢|呀)?|在哪(?:吗|呢|呀)?|怎么走(?:呢|呀)?|在何处|的位置|怎么去(?:呢|呀)?|怎样去|如何去|在几楼)\s*$",
+    re.IGNORECASE,
+)
 _TRAILING_FILLERS = re.compile(
     r"(?:[\s,，]+(?:is\s+located|located|is|are|at|here|there|right\s+now|now|please|for\s+me|tolong|ya|on\s+campus|in\s+campus)"
     r"|(?:\s*|(?<=[\w\u4e00-\u9fff]))(?:在哪里(?:吗|呢|呀)?|在哪儿(?:吗|呢|呀)?|在哪(?:吗|呢|呀)?|怎么走(?:呢|呀)?|在何处|的位置|怎么去(?:呢|呀)?|怎样去|如何去|在几楼|吗|呢)"
@@ -567,7 +571,7 @@ def is_navigation_query(query: str, *, db=None) -> bool:
         if pattern.search(cleaned):
             return True
     stripped_greeting = _GREETING_LEADIN.sub("", cleaned, count=1).strip()
-    if _CONVERSATIONAL_PREFIX.search(stripped_greeting) or _TRAILING_FILLERS.search(cleaned):
+    if _CONVERSATIONAL_PREFIX.search(stripped_greeting) or _TRAILING_NAV_SUFFIX.search(cleaned):
         return True
     if _FROM_TO_PATTERN.search(cleaned) or _TO_FROM_PATTERN.search(cleaned):
         return True

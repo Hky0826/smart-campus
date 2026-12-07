@@ -26,7 +26,7 @@ def test_chatbot_controller_hands_free_properties():
 
     # Test slots for RAG status, navigation, citations
     controller._on_rag_status("searching", "where is the lift")
-    assert controller.ragStatus == "Searching database..."
+    assert controller.ragStatus == "Searching campus records..."
 
     controller._on_navigation({"instructions": [{"instruction": "Turn left"}]})
     assert len(controller.currentNavigation.get("instructions", [])) == 1
@@ -74,9 +74,10 @@ def test_live_duplex_worker_stop_audio_playback():
 
 
 def test_chatbot_controller_gain_properties():
+    from access_control.ui.access_control_gui.controllers.chatbot_controller import DEFAULT_OUTPUT_GAIN
     mock_api = MagicMock()
     controller = ChatbotController(mock_api)
-    assert controller.outputGain == 0.65
+    assert controller.outputGain == DEFAULT_OUTPUT_GAIN
     assert controller.micGain == 0.80
     assert controller.bargeThreshold == 350.0
 

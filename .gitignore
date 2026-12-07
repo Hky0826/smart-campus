@@ -10,7 +10,6 @@
 *.cert
 *.crt
 ethereal_account.json
-mapping_and_notification/backend/data/ethereal_account.json
 cloud/dashboard/backend/.env
 
 # ==============================================================================
@@ -173,9 +172,6 @@ sample_*.png
 # ==============================================================================
 # Application Uploads & Generated Visualizations
 # ==============================================================================
-mapping_and_notification/backend/uploads/qr_codes/
-mapping_and_notification/backend/uploads/visualisations/
-mapping_and_notification/backend/uploads/temp/
 mapping_and_notification/ai-services/debug_images/
 cloud/dashboard/backend/app/static/uploads/
 runtime-data/

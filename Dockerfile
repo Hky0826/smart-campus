@@ -47,12 +47,13 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir -r cloud/requirements.txt
 
-# 2. Copy Application Source Code (Central Server + In-Process AI Services)
+# 2. Copy Application Source Code (Central Server + Shared Edge Common + In-Process AI Services)
 COPY cloud/ ./cloud/
+COPY shared/ ./shared/
 COPY mapping_and_notification/ai-services/ ./mapping_and_notification/ai-services/
 
 # 3. Seed default floorplan images into persistent runtime storage directory
-COPY mapping_and_notification/backend/uploads/ /app/runtime-data/private/floorplans/
+COPY cloud/dashboard/backend/seed_floorplans/ /app/runtime-data/private/floorplans/
 
 # 4. Copy built frontend static bundle from frontend-builder stage
 COPY --from=frontend-builder /app/cloud/dashboard/backend/app/static/vite /app/cloud/dashboard/backend/app/static/vite

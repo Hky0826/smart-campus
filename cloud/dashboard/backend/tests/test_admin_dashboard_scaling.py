@@ -384,7 +384,7 @@ def test_csv_import_all_roles_effective_access_rbac_matrix_and_paginated_logs():
         assert toggle["ok"] is True
 
         logs_page = infrastructure.list_auth_logs_paginated(
-            page=1, page_size=10, q="", auth_status="FAILED", device_id=None, user_id=None, date_from=None, date_to=None, db=db, current_admin=actor
+            page=1, page_size=10, q="", auth_status="FAILED", device_id=None, user_id=None, role_id=None, date_from=None, date_to=None, db=db, current_admin=actor
         )
         assert logs_page["total"] == 1
 

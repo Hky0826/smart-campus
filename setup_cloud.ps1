@@ -296,34 +296,6 @@ if (-not $SkipFrontendBuild) {
     $viteIndexFile = Join-Path $repoRoot "cloud\dashboard\backend\app\static\vite\index.html"
     
     if (Get-Command npm -ErrorAction SilentlyContinue) {
-        # Mapping Microservice setup
-        $mappingBackendDir = Join-Path $repoRoot "mapping_and_notification\backend"
-        $mappingFrontendDir = Join-Path $repoRoot "mapping_and_notification\frontend"
-        if (Test-Path -LiteralPath $mappingBackendDir) {
-            Write-Info "Installing dependencies for Mapping Microservice Backend..."
-            Push-Location $mappingBackendDir
-            try {
-                npm install --quiet
-                Write-Info "Mapping Backend dependencies installed successfully."
-            } catch {
-                Write-Warn "Failed to install mapping backend dependencies."
-            } finally {
-                Pop-Location
-            }
-        }
-        if (Test-Path -LiteralPath $mappingFrontendDir) {
-            Write-Info "Installing dependencies for Mapping Microservice Frontend..."
-            Push-Location $mappingFrontendDir
-            try {
-                npm install --quiet
-                Write-Info "Mapping Frontend dependencies installed successfully."
-            } catch {
-                Write-Warn "Failed to install mapping frontend dependencies."
-            } finally {
-                Pop-Location
-            }
-        }
-
         if (-not (Test-Path -LiteralPath $viteIndexFile)) {
             Write-Info "Building dashboard frontend static assets (npm run build)..."
             Push-Location $frontendDir
@@ -345,14 +317,14 @@ if (-not $SkipFrontendBuild) {
         Write-Info "Node.js / npm not found on PATH. Using existing static dashboard build."
     }
 
-    # Ensure floorplan images are synced into mapping microservice uploads
+    # Ensure floorplan images are synced into persistent private floorplan storage
     $floorplanSource = Join-Path $repoRoot "floorplan"
-    $backendUploads = Join-Path $repoRoot "mapping_and_notification\backend\uploads"
+    $privateFloorplans = Join-Path $repoRoot "runtime-data\private\floorplans"
     if (Test-Path -LiteralPath $floorplanSource) {
-        if (-not (Test-Path -LiteralPath $backendUploads)) { New-Item -ItemType Directory -Path $backendUploads -Force | Out-Null }
+        if (-not (Test-Path -LiteralPath $privateFloorplans)) { New-Item -ItemType Directory -Path $privateFloorplans -Force | Out-Null }
         Get-ChildItem -Path $floorplanSource -File |
             Where-Object { $_.Extension -match '^\.(jpe?g|png|webp)$' } |
-            Copy-Item -Destination $backendUploads -Force -ErrorAction SilentlyContinue
+            Copy-Item -Destination $privateFloorplans -Force -ErrorAction SilentlyContinue
     }
 }
 
