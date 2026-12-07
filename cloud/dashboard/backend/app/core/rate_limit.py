@@ -267,6 +267,6 @@ def client_ip(request: Request, trusted_proxy_ips: tuple[str, ...] = ()) -> str:
     return peer
 
 
-def enforce_limit(key: str, limit: int, window_seconds: int) -> None:
+def enforce_limit(key: str, limit: int, window_seconds: int, detail: str = "Too many requests") -> None:
     if not limiter.allow(key, limit, window_seconds):
-        raise HTTPException(status_code=429, detail="Too many requests")
+        raise HTTPException(status_code=429, detail=detail)

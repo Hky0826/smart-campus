@@ -17,7 +17,7 @@ jobs:
       - name: Install Python test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest fastapi httpx pydantic[email] sqlalchemy pyjwt bcrypt cryptography passlib[bcrypt] python-dotenv requests numpy
+          pip install pytest fastapi httpx pydantic[email] sqlalchemy pyjwt bcrypt cryptography passlib[bcrypt] python-dotenv requests numpy google-genai python-multipart
       - name: Run core access-policy, auth, sync, and storage unit tests
         run: |
           pytest -v \
@@ -44,6 +44,9 @@ jobs:
             surveillance/tests/test_edge_sqlite_pool.py \
             surveillance/tests/test_database_and_sync.py \
             surveillance/tests/test_continuous_recheck.py
+      - name: Run RagChatbot unit tests
+        run: |
+          pytest -v cloud/RagChatbot/tests
 
   frontend-build:
     runs-on: ubuntu-latest
