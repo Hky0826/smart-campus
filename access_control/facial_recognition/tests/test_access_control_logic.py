@@ -113,20 +113,41 @@ class AccessControlLogicTests(unittest.TestCase):
         self.frame = np.zeros((120, 120, 3), dtype=np.uint8)
         self.clock = FakeClock()
 
-    def pipeline(self, faces, vectors, templates, *, samples=1, stable_frames=1, spoof="live", aligner=None, pad_smooth_frames=None):
-        config = AccessControlConfig(
-            recognition_threshold=0.75,
-            recognition_delay_seconds=0.0,
-            min_embedding_samples=samples,
-            max_embedding_samples=max(samples, 3),
-            min_stable_frames=stable_frames,
-            min_stable_duration_ms=0,
-            pad_smooth_frames=pad_smooth_frames if pad_smooth_frames is not None else stable_frames,
-        )
+    def pipeline(
+        self,
+        faces,
+        vectors,
+        templates,
+        *,
+        samples=1,
+        max_samples=None,
+        stable_frames=1,
+        spoof="live",
+        aligner=None,
+        pad_smooth_frames=None,
+        pad_required=None,
+        pad_deny_streak=1,
+        no_match_deny_grace_seconds=0.0,
+        pad_detector=None,
+    ):
+        config_kwargs = {
+            "recognition_threshold": 0.75,
+            "recognition_delay_seconds": 0.0,
+            "min_embedding_samples": samples,
+            "max_embedding_samples": max_samples if max_samples is not None else max(samples, 3),
+            "no_match_deny_grace_seconds": no_match_deny_grace_seconds,
+            "min_stable_frames": stable_frames,
+            "min_stable_duration_ms": 0,
+            "pad_smooth_frames": pad_smooth_frames if pad_smooth_frames is not None else stable_frames,
+            "pad_deny_streak": pad_deny_streak,
+        }
+        if pad_required is not None:
+            config_kwargs["pad_required"] = pad_required
+        config = AccessControlConfig(**config_kwargs)
         return AccessControlPipeline(
             FakeDetector(faces), FakeEmbedder(vectors), FakeRepository(templates), config,
             aligner=aligner or PassAligner(), spoof_detector=FakeSpoof(spoof),
-            pad_detector=FakePAD(spoof),
+            pad_detector=pad_detector or FakePAD(spoof),
             quality_checker=AlwaysQuality(), clock=self.clock.monotonic,
         )
 
@@ -254,6 +275,78 @@ class AccessControlLogicTests(unittest.TestCase):
         result = pipeline.process_frame(self.frame)
 
         self.assertEqual(result["authentication_result"], AuthenticationResult.GRANT.value)
+
+    def test_no_match_waits_for_grace_window_before_denying(self):
+        template = FaceTemplate("user_001", np.array([1.0, 0.0]), "front")
+        pipeline = self.pipeline(
+            [face()],
+            [0.0, 1.0],
+            [template],
+            samples=1,
+            max_samples=3,
+            no_match_deny_grace_seconds=2.0,
+        )
+        for _ in range(4):
+            res = pipeline.process_frame(self.frame)
+            self.assertEqual(res["authentication_result"], AuthenticationResult.RETRY_INSUFFICIENT_SAMPLES.value)
+            self.clock.advance(0.4)
+
+        # Total elapsed = 1.6s (< 2.0s), still retrying even though sample_count == 3
+        self.assertEqual(pipeline.repository.events, [])
+
+        # Advance past 2.0s grace window -> terminal DENY_NO_MATCH
+        self.clock.advance(0.5)
+        denied = pipeline.process_frame(self.frame)
+        self.assertEqual(denied["authentication_result"], AuthenticationResult.DENY_NO_MATCH.value)
+        self.assertEqual(len(pipeline.repository.events), 1)
+        self.assertEqual(pipeline.repository.events[0][1], "FAILED")
+
+    def test_pad_spoof_requires_consecutive_streak_and_resets_on_live(self):
+        template = FaceTemplate("user_001", np.array([1.0, 0.0]), "front")
+        pad = FakePAD(state="spoof", score=0.2)
+        pipeline = self.pipeline(
+            [face()],
+            [1.0, 0.0],
+            [template],
+            samples=2,
+            max_samples=5,
+            pad_smooth_frames=1,
+            pad_required=True,
+            pad_deny_streak=3,
+            pad_detector=pad,
+        )
+
+        # Two spoof frames stay in retry
+        for _ in range(2):
+            res = pipeline.process_frame(self.frame)
+            self.assertEqual(res["authentication_result"], AuthenticationResult.RETRY_UNSTABLE_TRACK.value)
+            self.clock.advance(0.1)
+
+        # A live frame resets the spoof streak
+        pad.state = "live"
+        pad.score = 0.95
+        res_live = pipeline.process_frame(self.frame)
+        self.assertEqual(res_live["authentication_result"], AuthenticationResult.RETRY_INSUFFICIENT_SAMPLES.value)
+        self.clock.advance(0.1)
+
+        # Now require 3 fresh consecutive spoof frames to emit DENY_SPOOF
+        pad.state = "spoof"
+        pad.score = 0.2
+        self.assertEqual(pipeline.process_frame(self.frame)["authentication_result"], AuthenticationResult.RETRY_UNSTABLE_TRACK.value)
+        self.clock.advance(0.1)
+        self.assertEqual(pipeline.process_frame(self.frame)["authentication_result"], AuthenticationResult.RETRY_UNSTABLE_TRACK.value)
+        self.clock.advance(0.1)
+        final = pipeline.process_frame(self.frame)
+        self.assertEqual(final["authentication_result"], AuthenticationResult.DENY_SPOOF.value)
+        self.assertFalse(final["spoofing_passed"])
+
+    def test_default_config_sets_lenient_denial_windows(self):
+        cfg = AccessControlConfig()
+        self.assertGreaterEqual(cfg.max_embedding_samples, 25)
+        self.assertGreaterEqual(cfg.no_match_deny_grace_seconds, 2.5)
+        self.assertGreaterEqual(cfg.pad_smooth_frames, 5)
+        self.assertGreaterEqual(cfg.pad_deny_streak, 3)
+        self.assertGreaterEqual(cfg.spoof_frames, 20)
 
 
 if __name__ == "__main__":

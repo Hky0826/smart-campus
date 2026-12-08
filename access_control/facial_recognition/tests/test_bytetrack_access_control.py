@@ -269,9 +269,11 @@ class AccessControlIdentityPersistenceTests(unittest.TestCase):
             recognition_threshold=0.75,
             min_embedding_samples=1,
             max_embedding_samples=1,
+            no_match_deny_grace_seconds=0.0,
             min_stable_frames=1,
             min_stable_duration_ms=0,
             pad_smooth_frames=1,
+            pad_deny_streak=1,
         )
 
         pipeline = AccessControlPipeline(

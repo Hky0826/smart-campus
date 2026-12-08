@@ -150,12 +150,16 @@ _ALLOWED_ACCESS_OVERRIDE_KEYS: dict[str, type] = {
     "detection_threshold": float,
     "min_face_size": int,
     "min_embedding_samples": int,
+    "max_embedding_samples": int,
+    "no_match_deny_grace_seconds": float,
     "candidate_consistency_ratio": float,
     "recognition_delay_seconds": float,
     "require_liveness": bool,
     "pad_required": bool,
     "pad_threshold": float,
     "pad_smooth_frames": int,
+    "pad_deny_streak": int,
+    "spoof_frames": int,
     "door_relay_enabled": bool,
     "door_unlock_duration_seconds": float,
     "audio_enabled": bool,
@@ -370,12 +374,14 @@ class AccessControlConfig(RuntimeConfig):
     min_face_size: int = _int_env("EDGE_ACCESS_MIN_FACE_SIZE", 48, "ACCESS_MIN_FACE_SIZE")
     min_inter_eye_distance: float = _float_env("EDGE_ACCESS_MIN_INTER_EYE_DISTANCE", 18.0)
     min_embedding_samples: int = _int_env("EDGE_ACCESS_MIN_EMBEDDING_SAMPLES", 2, "ACCESS_MIN_EMBEDDING_SAMPLES")
-    max_embedding_samples: int = _int_env("EDGE_ACCESS_MAX_EMBEDDING_SAMPLES", 15, "ACCESS_MAX_EMBEDDING_SAMPLES")
+    max_embedding_samples: int = _int_env("EDGE_ACCESS_MAX_EMBEDDING_SAMPLES", 25, "ACCESS_MAX_EMBEDDING_SAMPLES")
+    no_match_deny_grace_seconds: float = _float_env("EDGE_ACCESS_NO_MATCH_DENY_GRACE_SECONDS", 2.5, "ACCESS_NO_MATCH_DENY_GRACE_SECONDS")
     embedding_outlier_threshold: float = _float_env("EDGE_ACCESS_EMBEDDING_OUTLIER_THRESHOLD", 0.25, "ACCESS_EMBEDDING_OUTLIER_THRESHOLD")
     candidate_consistency_ratio: float = _float_env("EDGE_ACCESS_CANDIDATE_CONSISTENCY_RATIO", 0.65, "ACCESS_CANDIDATE_CONSISTENCY_RATIO")
     min_stable_frames: int = _int_env("EDGE_ACCESS_MIN_STABLE_FRAMES", 2, "ACCESS_MIN_STABLE_FRAMES")
     min_stable_duration_ms: int = _int_env("EDGE_ACCESS_MIN_STABLE_DURATION_MS", 100, "ACCESS_MIN_STABLE_DURATION_MS")
     spoof_history_size: int = _int_env("EDGE_ACCESS_SPOOF_HISTORY_SIZE", 4)
+    spoof_frames: int = _int_env("EDGE_ACCESS_SPOOF_FRAMES", 20, "ACCESS_SPOOF_FRAMES")
     max_missed_frames: int = _int_env("EDGE_ACCESS_MAX_MISSED_FRAMES", 3, "ACCESS_MAX_MISSED_FRAMES")
     track_timeout_ms: int = _int_env("EDGE_ACCESS_TRACK_TIMEOUT_MS", 1000, "ACCESS_TRACK_TIMEOUT_MS")
     min_iou_for_match: float = _float_env("EDGE_ACCESS_MIN_IOU_FOR_MATCH", 0.30, "ACCESS_MIN_IOU_FOR_MATCH")
@@ -407,7 +413,8 @@ class AccessControlConfig(RuntimeConfig):
     pad_required: bool = _bool_env("EDGE_ACCESS_PAD_REQUIRED", os.getenv("APP_ENV", "development").lower() == "production")
     pad_threshold: float = _float_env("EDGE_ACCESS_PAD_THRESHOLD", 0.75, "ACCESS_PAD_THRESHOLD")
     pad_scale: float = _float_env("EDGE_ACCESS_PAD_SCALE", 2.7, "ACCESS_PAD_SCALE")
-    pad_smooth_frames: int = _int_env("EDGE_ACCESS_PAD_SMOOTH_FRAMES", 3, "ACCESS_PAD_SMOOTH_FRAMES")
+    pad_smooth_frames: int = _int_env("EDGE_ACCESS_PAD_SMOOTH_FRAMES", 5, "ACCESS_PAD_SMOOTH_FRAMES")
+    pad_deny_streak: int = _int_env("EDGE_ACCESS_PAD_DENY_STREAK", 3, "ACCESS_PAD_DENY_STREAK")
     presence_activation_enabled: bool = _bool_env("EDGE_PRESENCE_ACTIVATION_ENABLED", True, "PRESENCE_ACTIVATION_ENABLED")
     presence_dwell_seconds: float = _float_env("EDGE_PRESENCE_DWELL_SECONDS", 3.0, "PRESENCE_DWELL_SECONDS")
     presence_detection_grace_ms: int = _int_env("EDGE_PRESENCE_DETECTION_GRACE_MS", 400, "PRESENCE_DETECTION_GRACE_MS")

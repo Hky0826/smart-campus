@@ -133,7 +133,8 @@ class AccessControlPipeline:
         self.matcher = matcher or TemplateMatcher(self.config.recognition_threshold)
         self.identity_manager = identity_manager or IdentityManager()
         self.spoof_detector = spoof_detector or MotionSpoofDetector(
-            history_size=getattr(self.config, "spoof_history_size", 4)
+            history_size=getattr(self.config, "spoof_history_size", 4),
+            spoof_frames=max(1, int(getattr(self.config, "spoof_frames", 20))),
         )
         self.pad_detector = pad_detector or load_pad(self.config)
         self.quality_checker = quality_checker or FaceQualityChecker(
@@ -168,6 +169,8 @@ class AccessControlPipeline:
         self._last_granted_embedding: tuple[int | None, np.ndarray] | None = None
         self._recognition_interval = 0.25
         self._pad_track_history: dict[int, deque[float]] = {}
+        self._pad_spoof_streak: dict[int, int] = {}
+        self._track_verification_started_at: float | None = None
 
         presence_cfg = PresenceConfig(
             enabled=getattr(self.config, "presence_activation_enabled", True),
@@ -260,6 +263,8 @@ class AccessControlPipeline:
         self.identity_manager.update_active_tracks(active_track_ids, timestamp=timestamp)
         if self._pad_track_history:
             self._pad_track_history = {tid: hist for tid, hist in self._pad_track_history.items() if tid in active_track_ids}
+        if self._pad_spoof_streak:
+            self._pad_spoof_streak = {tid: count for tid, count in self._pad_spoof_streak.items() if tid in active_track_ids}
 
         # Fast-Path: Persistent Track Identity Check (Track-then-Recognize)
         # Avoid repeatedly running face recognition once identity is assigned to this active track
@@ -407,8 +412,36 @@ class AccessControlPipeline:
                     ))
 
                 liveness_failed = effective_pad_state != "live" if self.config.pad_required else spoof_result.state != "live"
+                if self.config.pad_required and track.track_id is not None and effective_pad_state == "live":
+                    self._pad_spoof_streak.pop(track.track_id, None)
                 if liveness_failed:
                     is_spoof = effective_pad_state == "spoof" or (not self.config.pad_required and spoof_result.state == "spoof")
+                    if is_spoof and self.config.pad_required and track.track_id is not None:
+                        required_streak = max(1, int(getattr(self.config, "pad_deny_streak", 3)))
+                        streak = self._pad_spoof_streak.get(track.track_id, 0) + 1
+                        self._pad_spoof_streak[track.track_id] = streak
+                        if streak < required_streak:
+                            logger.info(
+                                "Access-control PAD spoof retry (%d/%d): score=%.4f threshold=%.4f",
+                                streak,
+                                required_streak,
+                                effective_pad_score,
+                                pad_result.threshold,
+                            )
+                            timer.total()
+                            return with_presence(self._deny(
+                                "Verifying liveness",
+                                face_count,
+                                AuthenticationResult.RETRY_UNSTABLE_TRACK,
+                                spoofing_passed=False,
+                                similarity=effective_pad_score,
+                                metrics=timer.metrics,
+                                bbox=bbox,
+                                bboxes=bboxes,
+                                pad_score=effective_pad_score,
+                                pad_model_version=pad_version,
+                            ))
+                        self._pad_spoof_streak.pop(track.track_id, None)
                     reason = "Spoofing/liveness check failed." if is_spoof else "Liveness check inconclusive."
                     if is_spoof:
                         spoof_image_path = self._save_face_snapshot(frame, face, force=True)
@@ -459,6 +492,8 @@ class AccessControlPipeline:
                     threshold=self.config.recognition_threshold,
                     include_inactive=True,
                 )
+            if self._track_verification_started_at is None:
+                self._track_verification_started_at = timestamp
             candidate_id = str(match.user_id) if match.matched and match.user_id is not None else None
             self.embedding_aggregator.add_sample(
                 embedding, float(quality.score), timestamp, candidate_id=candidate_id
@@ -494,13 +529,14 @@ class AccessControlPipeline:
             if consistent_candidate is None:
                 timer.mark("database_matching")
                 timer.total()
-                terminal = self.embedding_aggregator.sample_count >= self.config.max_embedding_samples
+                terminal = self._no_match_denial_ready(timestamp)
                 if terminal:
                     image_path = self._save_face_snapshot(frame, face, force=True)
                     self._log_event(None, "FAILED", match.similarity, image_path=image_path)
                     self.embedding_aggregator.reset()
+                    self._track_verification_started_at = None
                 result = self._deny(
-                    "Candidate identity is not consistent across frames",
+                    "Candidate identity is not consistent across frames" if terminal else "Verifying face identity",
                     face_count,
                     AuthenticationResult.DENY_NO_MATCH if terminal else AuthenticationResult.RETRY_INSUFFICIENT_SAMPLES,
                     similarity=match.similarity,
@@ -535,9 +571,10 @@ class AccessControlPipeline:
             )
 
             if not match.matched or str(match.user_id) != consistent_candidate:
-                # Rejection Leniency: If we haven't reached max_embedding_samples yet,
-                # do not issue a premature denial! Keep accumulating samples to give the user a fair chance.
-                if self.embedding_aggregator.sample_count < self.config.max_embedding_samples:
+                # Rejection Leniency: Keep accumulating samples until both max_embedding_samples
+                # and no_match_deny_grace_seconds are reached so transient pose/lighting issues
+                # do not trigger a premature hard denial.
+                if not self._no_match_denial_ready(timestamp):
                     timer.mark("database_matching")
                     timer.total()
                     return with_presence(self._deny(
@@ -564,6 +601,7 @@ class AccessControlPipeline:
                 image_path = self._save_face_snapshot(frame, face, force=True)
                 self._log_event(None, "FAILED", match.similarity, image_path=image_path)
                 self.embedding_aggregator.reset()
+                self._track_verification_started_at = None
                 timer.total()
                 return cache_and_return(self._deny(
                     "Unknown face or low-confidence match",
@@ -902,8 +940,20 @@ class AccessControlPipeline:
             result["track_id"] = self._active_track_id
         return result
 
+    def _no_match_denial_ready(self, timestamp: float) -> bool:
+        """Return True only once both sample count and elapsed grace window are exhausted."""
+        if self.embedding_aggregator.sample_count < self.config.max_embedding_samples:
+            return False
+        grace_seconds = max(0.0, float(getattr(self.config, "no_match_deny_grace_seconds", 0.0)))
+        if grace_seconds <= 0.0 or self._track_verification_started_at is None:
+            return True
+        return (timestamp - self._track_verification_started_at) >= grace_seconds
+
     def _reset_active_track(self) -> None:
+        if self._active_track_id is not None:
+            self._pad_spoof_streak.pop(self._active_track_id, None)
         self._active_track_id = None
+        self._track_verification_started_at = None
         self.embedding_aggregator.reset()
         reset = getattr(self.spoof_detector, "reset", None)
         if callable(reset):
